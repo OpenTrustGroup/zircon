@@ -101,6 +101,16 @@ namespace {
 // Implementation helper for ProtectLocked
 zx_status_t ProtectOrUnmap(const fbl::RefPtr<VmAspace>& aspace, vaddr_t base, size_t size,
                            uint new_arch_mmu_flags) {
+    // Do not put the write permission on an existing hardware mapping. An individual mapping may
+    // be the result of a read fault and still owe a copy-on-write step, or it may be a pager-backed
+    // page that is not dirty and has to fault on write so the pager can be asked to dirty it. Both
+    // need the write to fault, so the permission is dropped here and the fault handler restores it
+    // per page. Only a user aspace can take that lazy fault: the kernel protects its own image
+    // through this path and has no fault path that would put the permission back.
+    if ((new_arch_mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) && aspace->is_user()) {
+        new_arch_mmu_flags &= ~ARCH_MMU_FLAG_PERM_WRITE;
+    }
+
     if (new_arch_mmu_flags & ARCH_MMU_FLAG_PERM_RWX_MASK) {
         return aspace->arch_aspace().Protect(base, size / PAGE_SIZE, new_arch_mmu_flags);
     } else {

@@ -1767,9 +1767,6 @@ TEST(PagerWriteback, DirtyNoTrapRandomOffsets) {
 
 // Tests that adding the WRITE permission with zx_vmar_protect does not override read-only mappings
 // required in order to track dirty transitions.
-// [PORT-BLOCKED] VmMapping::ProtectLocked grants write on the hardware mapping without excluding
-// clean pager-backed pages, so the write never faults and dirty tracking never runs.
-/*
 TEST(PagerWriteback, DirtyAfterMapProtect) {
   UserPager pager;
   ASSERT_TRUE(pager.Init());
@@ -1837,7 +1834,6 @@ TEST(PagerWriteback, DirtyAfterMapProtect) {
     ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
   }
 }
-*/
 
 // Tests that zero pages are supplied by the kernel for the newly extended range after a resize, and
 // are not overwritten by a pager supply.
