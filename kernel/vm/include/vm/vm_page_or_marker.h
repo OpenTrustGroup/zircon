@@ -86,8 +86,9 @@ private:
     vm_page* page_;
 };
 
-// Upstream tags for AddPageLocked overwrite policy. They are accepted so upstream call sites
-// compile, but AddPageLocked does not act on them yet: it fills only an empty slot.
+// Upstream tags for AddPageLocked overwrite policy. None fills only an empty slot, Zero may also
+// replace a marker, which is how a zero page is promoted to a real one, and NonZero may replace
+// a page too, handing the displaced page back to the caller.
 enum class CanOverwriteContent { None, Zero, NonZero };
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_PAGE_OR_MARKER_H_

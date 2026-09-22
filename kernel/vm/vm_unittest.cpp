@@ -14,6 +14,7 @@
 #include <vm/vm_address_region.h>
 #include <vm/vm_aspace.h>
 #include <vm/vm_object.h>
+#include <vm/fault.h>
 #include <vm/vm_object_paged.h>
 #include <vm/vm_object_physical.h>
 #include <zircon/types.h>
@@ -952,6 +953,36 @@ static bool vmo_lookup_test() {
     END_TEST;
 }
 
+// A range lookup that has to fault in a page missing from the page list must report that page
+// under its own index, not under the index of the committed page that follows it.
+static bool vmo_lookup_missing_page_index_test() {
+    BEGIN_TEST;
+
+    fbl::RefPtr<VmObject> vmo;
+    zx_status_t status = VmObjectPaged::Create(PMM_ALLOC_FLAG_ANY, 2 * PAGE_SIZE, &vmo);
+    ASSERT_EQ(ZX_OK, status, "vmobject creation\n");
+    uint64_t committed;
+    status = vmo->CommitRange(PAGE_SIZE, PAGE_SIZE, &committed);
+    ASSERT_EQ(ZX_OK, status, "committing the second page\n");
+
+    // Each index has to be reported exactly once.
+    paddr_t pas[2] = {0, 0};
+    auto lookup_fn = [](void* context, size_t offset, size_t index, paddr_t pa) -> zx_status_t {
+        paddr_t* pas = static_cast<paddr_t*>(context);
+        if (index >= 2 || pas[index] != 0 || offset != index * PAGE_SIZE) {
+            return ZX_ERR_BAD_STATE;
+        }
+        pas[index] = pa;
+        return ZX_OK;
+    };
+    status = vmo->Lookup(0, 2 * PAGE_SIZE, VMM_PF_FLAG_SW_FAULT, lookup_fn, pas);
+    EXPECT_EQ(ZX_OK, status, "lookup over a missing then a committed page\n");
+    EXPECT_NE(0u, pas[0], "the missing page was reported\n");
+    EXPECT_NE(0u, pas[1], "the committed page was reported\n");
+
+    END_TEST;
+}
+
 // TODO(ZX-1431): The ARM code's error codes are always ZX_ERR_INTERNAL, so
 // special case that.
 #if ARCH_ARM64
@@ -1063,6 +1094,7 @@ VM_UNITTEST(vmo_double_remap_test)
 VM_UNITTEST(vmo_read_write_smoke_test)
 VM_UNITTEST(vmo_cache_test)
 VM_UNITTEST(vmo_lookup_test)
+VM_UNITTEST(vmo_lookup_missing_page_index_test)
 VM_UNITTEST(arch_noncontiguous_map)
 // Uncomment for debugging
 // VM_UNITTEST(dump_all_aspaces)  // Run last

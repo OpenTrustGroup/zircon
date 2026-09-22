@@ -159,14 +159,15 @@ private:
     zx_status_t AddPage(vm_page_t* p, uint64_t offset);
     zx_status_t AddPageLocked(vm_page_t* p, uint64_t offset) TA_REQ(lock_);
 
-    // Overload accepting a VmPageOrMarker, so upstream paged-VMO code (e.g. the
-    // ported SupplyPages) can be used with as little change as possible. A marker
-    // has no representation in the 2018 page list, so it is materialized here as an
-    // allocated zero page (upstream instead stores a zero-page marker). The
-    // overwrite/do_range_update tags are accepted and ignored: the 2018 page list
-    // never overwrites and does its own range updates.
+    // Overload accepting a VmPageOrMarker, so a zero page marker can be stored as
+    // well as a page. On success |p| is left empty, the slot having taken what it
+    // held. |overwrite| says which existing content may be displaced: None refuses
+    // any, Zero additionally allows a marker to be replaced (which is how a zero
+    // page is promoted to a real one), and NonZero allows a page as well. A
+    // displaced page is handed back through |released_page| for the caller to free
+    // once the lock is dropped, so a caller passing NonZero must supply it.
     zx_status_t AddPageLocked(VmPageOrMarker* p, uint64_t offset, CanOverwriteContent overwrite,
-                              void* released_page, bool do_range_update) TA_REQ(lock_);
+                              vm_page_t** released_page, bool do_range_update) TA_REQ(lock_);
 
     // Classifies a page that has just become resident in this VMO's page_list_ into
     // the appropriate page queue. This is the single Set choke point: every path that

@@ -746,9 +746,6 @@ TEST(PagerWriteback, FailDirtyRequests) {
 }
 
 // Tests that DIRTY requests are generated when offsets with zero page markers are written to.
-// [PORT-BLOCKED] 2018 page lists have no zero markers, so the kernel commits a real page for every
-// offset in a zero range instead of leaving it uncommitted.
-/*
 TEST(PagerWriteback, DirtyRequestsForZeroPages) {
   UserPager pager;
   ASSERT_TRUE(pager.Init());
@@ -837,12 +834,8 @@ TEST(PagerWriteback, DirtyRequestsForZeroPages) {
   ASSERT_EQ(data, *buf);
   ASSERT_TRUE(check_buffer_data(vmo, 0, kNumPages, expected.get(), true));
 }
-*/
 
 // Tests that ZX_PAGER_OP_DIRTY works for a mix of zero and non-zero pages.
-// [PORT-BLOCKED] 2018 page lists have no zero markers, so the kernel commits a real page for every
-// offset in a zero range instead of leaving it uncommitted.
-/*
 TEST(PagerWriteback, DirtyZeroAndNonZeroPages) {
   UserPager pager;
   ASSERT_TRUE(pager.Init());
@@ -891,12 +884,8 @@ TEST(PagerWriteback, DirtyZeroAndNonZeroPages) {
   ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
   ASSERT_TRUE(check_buffer_data(vmo, 0, kNumPages, expected.get(), true));
 }
-*/
 
 // Tests that ZX_PAGER_OP_FAIL can fail DIRTY page requests for zero pages.
-// [PORT-BLOCKED] 2018 page lists have no zero markers, so the kernel commits a real page for every
-// offset in a zero range instead of leaving it uncommitted.
-/*
 TEST(PagerWriteback, FailDirtyRequestsForZeroPages) {
   UserPager pager;
   ASSERT_TRUE(pager.Init());
@@ -944,7 +933,6 @@ TEST(PagerWriteback, FailDirtyRequestsForZeroPages) {
   ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
   ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
 }
-*/
 
 // Tests that DIRTY requests are generated for ranges including zero pages as expected.
 TEST(PagerWriteback, DirtyRequestsForZeroRanges) {
@@ -1558,9 +1546,6 @@ TEST(PagerWriteback, WritebackWithMapping) {
 
 // Tests that the zero page marker cannot be overwritten by another page, unless written to at which
 // point it is forked.
-// [PORT-BLOCKED] 2018 page lists have no zero markers, so the kernel commits a real page for every
-// offset in a zero range instead of leaving it uncommitted.
-/*
 TEST(PagerWriteback, CannotOverwriteZeroPage) {
   UserPager pager;
   ASSERT_TRUE(pager.Init());
@@ -1633,7 +1618,6 @@ TEST(PagerWriteback, CannotOverwriteZeroPage) {
     ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
   }
 }
-*/
 
 // Tests that VMOs created without the ZX_VMO_TRAP_DIRTY flag track dirty pages as expected.
 TEST(PagerWriteback, SimpleDirtyNoTrap) {
@@ -1707,9 +1691,6 @@ TEST(PagerWriteback, SimpleDirtyNoTrap) {
 
 // Tests that VMOs created without the ZX_VMO_TRAP_DIRTY flag track dirty pages as expected for a
 // random mix of zero and non-zero pages.
-// [PORT-BLOCKED] 2018 page lists have no zero markers, so the kernel commits a real page for every
-// offset in a zero range instead of leaving it uncommitted.
-/*
 TEST(PagerWriteback, DirtyNoTrapRandomOffsets) {
   UserPager pager;
   ASSERT_TRUE(pager.Init());
@@ -1763,7 +1744,6 @@ TEST(PagerWriteback, DirtyNoTrapRandomOffsets) {
   ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
   ASSERT_TRUE(check_buffer_data(vmo, 0, kNumPages, expected.get(), true));
 }
-*/
 
 // Tests that adding the WRITE permission with zx_vmar_protect does not override read-only mappings
 // required in order to track dirty transitions.
@@ -1837,9 +1817,6 @@ TEST(PagerWriteback, DirtyAfterMapProtect) {
 
 // Tests that zero pages are supplied by the kernel for the newly extended range after a resize, and
 // are not overwritten by a pager supply.
-// [PORT-BLOCKED] 2018 page lists have no zero markers, so the kernel commits a real page for every
-// offset in a zero range instead of leaving it uncommitted.
-/*
 TEST(PagerWriteback, ResizeSupplyZero) {
   UserPager pager;
   ASSERT_TRUE(pager.Init());
@@ -1916,7 +1893,6 @@ TEST(PagerWriteback, ResizeSupplyZero) {
     ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
   }
 }
-*/
 
 // Tests that writing to the newly extended range after a resize can generate DIRTY requests as
 // expected.
@@ -2076,9 +2052,6 @@ TEST(PagerWriteback, ResizeWriteback) {
   ASSERT_TRUE(check_buffer_data(vmo, 0, 3, expected.get(), true));
 }
 
-// [PORT-BLOCKED] 2018 page lists have no zero markers, so resizing a VMO larger does not
-// record a dirty zero range for the extended region and the query returns nothing.
-/*
 // Tests that a resize down unblocks outstanding DIRTY requests that are out-of-bounds.
 TEST(PagerWriteback, ResizeWithOutstandingDirtyRequests) {
   UserPager pager;
@@ -2171,6 +2144,5 @@ TEST(PagerWriteback, ResizeWithOutstandingDirtyRequests) {
   // The VMO has no dirty pages.
   ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
 }
-*/
 
 }  // namespace pager_tests

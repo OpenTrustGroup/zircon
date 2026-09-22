@@ -12,6 +12,8 @@
 #include <zircon/syscalls/object.h>
 
 #include <fbl/array.h>
+#include <fbl/type_support.h>
+#include <lib/zx/vmo.h>
 
 #include "test_helper.h"
 #include "test_thread.h"
@@ -126,6 +128,103 @@ TEST(PagerLocal, ResizeCloneWriteLeavesParentGap) {
   uint64_t parent_data = 1;
   ASSERT_OK(vmo->vmo().read(&parent_data, zx_system_get_page_size(), sizeof(parent_data)));
   ASSERT_EQ(0u, parent_data);
+}
+
+// Tests that populating a mapping over zero pages the pager supplied neither commits pages nor
+// raises a request. Populating a mapping is not a write to the content, so the markers stay for a
+// fault to resolve, and a read through the mapping sees zeroes. This holds whether or not the VMO
+// traps dirty transitions; without the trap, nothing else would stop a marker being replaced.
+static void MapRangeOverMarkers(uint32_t options) {
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  constexpr uint64_t kNumPages = 2;
+  const uint64_t len = kNumPages * zx_system_get_page_size();
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(kNumPages, options, &vmo));
+
+  // Supply the pages from a VMO with nothing committed, which leaves markers behind.
+  zx::vmo empty;
+  ASSERT_OK(zx::vmo::create(len, 0, &empty));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, kNumPages, fbl::move(empty)));
+  ASSERT_EQ(0u, CommittedBytes(vmo->vmo()));
+
+  zx_vaddr_t ptr;
+  ASSERT_OK(zx_vmar_map(zx_vmar_root_self(), 0, vmo->vmo().get(), 0, len,
+                        ZX_VM_FLAG_PERM_READ | ZX_VM_FLAG_PERM_WRITE | ZX_VM_FLAG_MAP_RANGE, &ptr));
+
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+  ASSERT_EQ(0u, CommittedBytes(vmo->vmo()));
+
+  auto buf = reinterpret_cast<volatile uint64_t*>(ptr + zx_system_get_page_size());
+  ASSERT_EQ(0u, *buf);
+  ASSERT_EQ(0u, CommittedBytes(vmo->vmo()));
+
+  ASSERT_OK(zx_vmar_unmap(zx_vmar_root_self(), ptr, len));
+}
+
+TEST(PagerLocal, MapRangeOverMarkers) { MapRangeOverMarkers(ZX_VMO_TRAP_DIRTY); }
+
+TEST(PagerLocal, MapRangeOverMarkersNoTrap) { MapRangeOverMarkers(0); }
+
+// Tests that writing a clone over a zero page its parent was supplied copies the zeroes into the
+// clone and leaves the parent's marker alone, as a write to a clone only reads its parent.
+TEST(PagerLocal, CloneWriteLeavesParentMarker) {
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmo(1, &vmo));
+  zx::vmo empty;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &empty));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1, fbl::move(empty)));
+  ASSERT_EQ(0u, CommittedBytes(vmo->vmo()));
+
+  auto clone = vmo->Clone();
+  ASSERT_NOT_NULL(clone);
+  uint64_t data = 0xdeadbeef;
+  ASSERT_OK(clone->vmo().write(&data, 0, sizeof(data)));
+
+  ASSERT_EQ(zx_system_get_page_size(), CommittedBytes(clone->vmo()));
+  ASSERT_EQ(0u, CommittedBytes(vmo->vmo()));
+  uint64_t parent_data = 1;
+  ASSERT_OK(vmo->vmo().read(&parent_data, 0, sizeof(parent_data)));
+  ASSERT_EQ(0u, parent_data);
+}
+
+// Tests that committing a range in which a missing page comes before a zero page the pager
+// supplied sends the read request on its own, and then a dirty request for the marker once the
+// read is answered. The two cannot share a request.
+TEST(PagerLocal, CommitGapThenMarker) {
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(2, ZX_VMO_TRAP_DIRTY, &vmo));
+
+  // Page 0 is missing; page 1 is supplied as zeroes, which leaves a marker.
+  zx::vmo empty;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &empty));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 1, 1, fbl::move(empty)));
+
+  TestThread t([vmo]() -> bool {
+    return vmo->vmo().op_range(ZX_VMO_OP_COMMIT, 0, 2 * zx_system_get_page_size(), nullptr, 0) ==
+           ZX_OK;
+  });
+  ASSERT_TRUE(t.Start());
+
+  // The read for page 0 comes first, and covers only that page.
+  ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+
+  // Then the marker asks to be dirtied.
+  ASSERT_TRUE(pager.WaitForPageDirty(vmo, 1, 1, ZX_TIME_INFINITE));
+  ASSERT_TRUE(pager.DirtyPages(vmo, 1, 1));
+
+  ASSERT_TRUE(t.Wait());
+  ASSERT_EQ(2 * zx_system_get_page_size(), CommittedBytes(vmo->vmo()));
 }
 
 }  // namespace pager_tests
