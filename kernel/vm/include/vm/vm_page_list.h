@@ -228,6 +228,54 @@ public:
         return ZX_OK;
     }
 
+    // Walk the range [start_offset, end_offset), calling |per_page_func| on every
+    // page that is present and |per_gap_func| once per maximal run of offsets that
+    // have no page. Both callbacks follow the enumeration protocol: ZX_ERR_NEXT to
+    // carry on, ZX_ERR_STOP to end the walk, any other value to abort it. A gap is
+    // reported as a half-open [start, end) offset range.
+    //
+    // Upstream walks page slots that can hold a page or a marker, so a gap there
+    // means neither; the 2018 page list stores raw vm_page_t*, so a gap is simply an
+    // offset with no page. The walk is layered on ForEveryPageInRange rather than on
+    // VmPageListNode, because a run of absent offsets can span nodes that are
+    // themselves absent from the tree, which a per-node walk cannot see.
+    template <typename PAGE_FUNC, typename GAP_FUNC>
+    zx_status_t ForEveryPageAndGapInRange(PAGE_FUNC per_page_func, GAP_FUNC per_gap_func,
+                                          uint64_t start_offset, uint64_t end_offset) {
+        DEBUG_ASSERT(IS_PAGE_ALIGNED(start_offset) && IS_PAGE_ALIGNED(end_offset));
+        uint64_t expected_off = start_offset;
+        bool stopped = false;
+        zx_status_t status = ForEveryPageInRange(
+            [&](vm_page* p, uint64_t off) {
+                if (off > expected_off) {
+                    zx_status_t st = per_gap_func(expected_off, off);
+                    if (unlikely(st != ZX_ERR_NEXT)) {
+                        stopped = true;
+                        return st;
+                    }
+                }
+                expected_off = off + PAGE_SIZE;
+                zx_status_t st = per_page_func(p, off);
+                if (unlikely(st != ZX_ERR_NEXT)) {
+                    stopped = true;
+                }
+                return st;
+            },
+            start_offset, end_offset);
+        // A callback that ended the walk has already had its say, and an error has to
+        // reach the caller unchanged; either way the trailing gap is not reported.
+        if (status != ZX_OK || stopped) {
+            return status;
+        }
+        if (expected_off < end_offset) {
+            zx_status_t st = per_gap_func(expected_off, end_offset);
+            if (unlikely(st != ZX_ERR_NEXT && st != ZX_ERR_STOP)) {
+                return st;
+            }
+        }
+        return ZX_OK;
+    }
+
     zx_status_t AddPage(vm_page*, uint64_t offset);
     vm_page* GetPage(uint64_t offset);
     // Removes the page at |offset| from the list, returning it via |page_out|.

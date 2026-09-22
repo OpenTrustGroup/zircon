@@ -1920,9 +1920,6 @@ TEST(PagerWriteback, ResizeSupplyZero) {
 
 // Tests that writing to the newly extended range after a resize can generate DIRTY requests as
 // expected.
-// [PORT-BLOCKED] Resizing a VMO larger does not raise dirty requests for the newly extended range,
-// so the writing thread blocks forever.
-/*
 TEST(PagerWriteback, ResizeDirtyRequest) {
   UserPager pager;
   ASSERT_TRUE(pager.Init());
@@ -2034,11 +2031,7 @@ TEST(PagerWriteback, ResizeDirtyRequest) {
   range = {.offset = 0, .length = 8, .options = 0};
   ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
 }
-*/
 
-// [PORT-BLOCKED] Resizing a VMO larger does not raise dirty requests for the newly extended
-// range, so the writing thread blocks forever.
-/*
 // Tests that writeback on a resized VMO works as expected.
 TEST(PagerWriteback, ResizeWriteback) {
   UserPager pager;
@@ -2082,7 +2075,6 @@ TEST(PagerWriteback, ResizeWriteback) {
   // Verify VMO contents.
   ASSERT_TRUE(check_buffer_data(vmo, 0, 3, expected.get(), true));
 }
-*/
 
 // [PORT-BLOCKED] 2018 page lists have no zero markers, so resizing a VMO larger does not
 // record a dirty zero range for the extended region and the query returns nothing.

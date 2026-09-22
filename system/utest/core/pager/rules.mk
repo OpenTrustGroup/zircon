@@ -21,6 +21,7 @@ MODULE_SRCS += \
     $(LOCAL_DIR)/test_thread.cpp \
     $(LOCAL_DIR)/pager.cpp \
     $(LOCAL_DIR)/pager-writeback.cpp \
+    $(LOCAL_DIR)/pager-local.cpp \
     $(LOCAL_DIR)/main.cpp
 
 MODULE_NAME := pager-test

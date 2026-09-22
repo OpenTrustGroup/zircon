@@ -217,6 +217,14 @@ zx_status_t VmObjectPaged::CreateExternal(fbl::RefPtr<PageSource> src, uint32_t 
     if (!ac.check())
         return ZX_ERR_NO_MEMORY;
 
+    // Start the kernel-supplied zero range empty: every offset in the VMO is the pager's to
+    // supply. Only growing the VMO opens a range up, since the boundary does not follow the
+    // size upwards.
+    if (vmo->is_source_preserving_page_content()) {
+        AutoLock a(&vmo->lock_);
+        vmo->supply_zero_offset_ = size;
+    }
+
     *obj = fbl::move(vmo);
 
     return ZX_OK;
@@ -428,6 +436,50 @@ zx_status_t VmObjectPaged::DirtyPages(uint64_t offset, uint64_t len) {
 
     uint64_t end = offset + len;
 
+    // A gap at or beyond supply_zero_offset_ is a range the kernel would supply as zeroes. The
+    // pager has now taken it on, so give it a real page, which the loop below then marks dirty
+    // along with everything else. Without this the write that raised the request would find a
+    // gap again and trap a second time, and the range would go on being reported as implicitly
+    // zero after the pager had already been told it was dirty.
+    if (supply_zero_offset_ < end) {
+        // Drop stale translations once for the whole range rather than once per page, which
+        // would walk every mapping for each page added.
+        const uint64_t fill_start = fbl::max(offset, supply_zero_offset_);
+        bool added = false;
+        for (uint64_t off = fill_start; off < end; off += PAGE_SIZE) {
+            if (page_list_.GetPage(off)) {
+                continue;
+            }
+            zx_status_t status = AddZeroPageLocked(off, false);
+            if (status != ZX_OK) {
+                if (added) {
+                    RangeChangeUpdateLocked(fill_start, off - fill_start);
+                }
+                // The loop below, which is what marks these pages dirty, no longer runs. A
+                // committed clean page beyond the boundary would break the rule the enumeration
+                // relies on, and TryAdvanceSupplyZeroOffsetLocked would then move the boundary
+                // over it and stop reporting it at all.
+                for (uint64_t done = fill_start; done < off; done += PAGE_SIZE) {
+                    vm_page_t* dirty_page = page_list_.GetPage(done);
+                    if (dirty_page) {
+                        dirty_page->flags |= VM_PAGE_PAGER_DIRTY;
+                    }
+                }
+                // Tell the source, as the loop below would have. A retry finds these pages
+                // already dirty and does not report them again, so a DIRTY request waiting on
+                // them would otherwise never be resolved.
+                if (off > fill_start) {
+                    page_source_->OnPagesDirtied(fill_start, off - fill_start);
+                }
+                return status;
+            }
+            added = true;
+        }
+        if (added) {
+            RangeChangeUpdateLocked(fill_start, end - fill_start);
+        }
+    }
+
     // Mark all existing pages in the range as dirty. In 2018, we don't have markers
     // for clean zero pages. If a page is missing, it's considered unsupplied.
     uint64_t new_dirty_start = offset;
@@ -465,6 +517,64 @@ zx_status_t VmObjectPaged::DirtyPages(uint64_t offset, uint64_t len) {
     return ZX_OK;
 }
 
+zx_status_t VmObjectPaged::AddZeroPageLocked(uint64_t offset, bool do_range_update) {
+    DEBUG_ASSERT(lock_.IsHeld());
+    DEBUG_ASSERT(!page_list_.GetPage(offset));
+
+    paddr_t pa;
+    vm_page_t* p = pmm_alloc_page(pmm_alloc_flags_, &pa);
+    if (!p) {
+        return ZX_ERR_NO_MEMORY;
+    }
+
+    InitializeVmPage(p);
+    ZeroPage(pa);
+
+    // if ARM and not fully cached, clean/invalidate the page after zeroing it
+#if ARCH_ARM64
+    if (cache_policy_ != ARCH_MMU_FLAG_CACHED) {
+        arch_clean_invalidate_cache_range((addr_t)paddr_to_physmap(pa), PAGE_SIZE);
+    }
+#endif
+
+    zx_status_t status = AddPageLocked(p, offset);
+    if (status != ZX_OK) {
+        pmm_free_page(p);
+        return status;
+    }
+
+    // A mapping may already cover this offset with the shared zero page from an earlier read
+    // fault, so drop the old translation and let the next access fault on the new page.
+    if (do_range_update) {
+        RangeChangeUpdateLocked(offset, PAGE_SIZE);
+    }
+    return ZX_OK;
+}
+
+void VmObjectPaged::TryAdvanceSupplyZeroOffsetLocked(uint64_t start_offset, uint64_t end_offset) {
+    DEBUG_ASSERT(lock_.IsHeld());
+    DEBUG_ASSERT(IS_PAGE_ALIGNED(start_offset));
+    DEBUG_ASSERT(IS_PAGE_ALIGNED(end_offset));
+
+    if (supply_zero_offset_ < start_offset || supply_zero_offset_ >= end_offset) {
+        return;
+    }
+
+    uint64_t new_zero_offset = supply_zero_offset_;
+    page_list_.ForEveryPageAndGapInRange(
+        [&new_zero_offset](auto*, uint64_t) {
+            new_zero_offset += PAGE_SIZE;
+            return ZX_ERR_NEXT;
+        },
+        [](uint64_t, uint64_t) {
+            // The first gap is where the kernel-supplied zeroes resume. Stop there.
+            return ZX_ERR_STOP;
+        },
+        supply_zero_offset_, end_offset);
+
+    supply_zero_offset_ = new_zero_offset;
+}
+
 // Adapted from VmCowPages::EnumerateDirtyRangesLocked (upstream). Without page
 // markers, 2018 uses supply_zero_offset_ as the boundary below which pages were
 // explicitly supplied, treating the range beyond it as implicitly dirty.
@@ -483,6 +593,11 @@ zx_status_t VmObjectPaged::EnumerateDirtyRanges(uint64_t offset, uint64_t len,
     // 2018 page lists do not have zero markers, so enumerate supplied dirty pages up to
     // supply_zero_offset_ and treat the rest as implicitly dirty.
 
+    // Pull the boundary forward over anything committed right after it first. That lets a page
+    // written beyond the boundary join the dirty range that ends at it, which is what the caller
+    // expects to see -- one range, not one on each side of an invisible internal boundary.
+    TryAdvanceSupplyZeroOffsetLocked(start_offset, end_offset);
+
     uint64_t dirty_start = 0;
     uint64_t dirty_len = 0;
     bool in_dirty_range = false;
@@ -492,11 +607,11 @@ zx_status_t VmObjectPaged::EnumerateDirtyRanges(uint64_t offset, uint64_t len,
     // |flush_range| translates that into a plain status so the protocol codes are not mistaken
     // for failures, and records an early stop in |stopped| for the callers below.
     bool stopped = false;
-    auto flush_range = [&](uint64_t off, uint64_t r_len) -> zx_status_t {
+    auto flush_range = [&](uint64_t off, uint64_t r_len, bool is_zero) -> zx_status_t {
         if (r_len == 0 || stopped) {
             return ZX_OK;
         }
-        zx_status_t status = dirty_range_fn(off, r_len, false);
+        zx_status_t status = dirty_range_fn(off, r_len, is_zero);
         if (status == ZX_ERR_STOP) {
             stopped = true;
             return ZX_OK;
@@ -518,7 +633,7 @@ zx_status_t VmObjectPaged::EnumerateDirtyRanges(uint64_t offset, uint64_t len,
                         if (off == dirty_start + dirty_len) {
                             dirty_len += PAGE_SIZE;
                         } else {
-                            zx_status_t st = flush_range(dirty_start, dirty_len);
+                            zx_status_t st = flush_range(dirty_start, dirty_len, false);
                             if (st != ZX_OK) return st;
                             if (stopped) return ZX_ERR_STOP;
                             dirty_start = off;
@@ -531,7 +646,7 @@ zx_status_t VmObjectPaged::EnumerateDirtyRanges(uint64_t offset, uint64_t len,
                     }
                 } else {
                     if (in_dirty_range) {
-                        zx_status_t st = flush_range(dirty_start, dirty_len);
+                        zx_status_t st = flush_range(dirty_start, dirty_len, false);
                         if (st != ZX_OK) return st;
                         if (stopped) return ZX_ERR_STOP;
                         in_dirty_range = false;
@@ -547,15 +662,53 @@ zx_status_t VmObjectPaged::EnumerateDirtyRanges(uint64_t offset, uint64_t len,
     }
 
     if (in_dirty_range) {
-        zx_status_t st = flush_range(dirty_start, dirty_len);
+        zx_status_t st = flush_range(dirty_start, dirty_len, false);
         if (st != ZX_OK) return st;
         in_dirty_range = false;
         dirty_len = 0;
     }
 
+    // The callback asked to stop, so there is no point walking the range past the boundary.
+    if (stopped) {
+        return ZX_OK;
+    }
+
     if (current < end_offset) {
-        // Beyond supply_zero_offset_, everything is dirty.
-        return flush_range(current, end_offset - current);
+        // At and beyond supply_zero_offset_ the pager has to be told about everything, because
+        // the kernel put it there rather than the pager: a committed page holds content the
+        // pager has never stored, and a gap is a run of zeroes it still has to write back.
+        // Report the gaps as zero so writeback can take a cheaper path over them.
+        uint64_t committed_start = current;
+        uint64_t committed_len = 0;
+        zx_status_t status = page_list_.ForEveryPageAndGapInRange(
+            [&](auto*, uint64_t off) {
+                if (committed_len == 0) {
+                    committed_start = off;
+                }
+                committed_len += PAGE_SIZE;
+                return ZX_ERR_NEXT;
+            },
+            [&](uint64_t gap_start, uint64_t gap_end) -> zx_status_t {
+                // The run of committed pages ends here, so report it before the gap itself.
+                zx_status_t st = flush_range(committed_start, committed_len, false);
+                if (st != ZX_OK) {
+                    return st;
+                }
+                committed_len = 0;
+                if (!stopped) {
+                    st = flush_range(gap_start, gap_end - gap_start, true);
+                    if (st != ZX_OK) {
+                        return st;
+                    }
+                }
+                return stopped ? ZX_ERR_STOP : ZX_ERR_NEXT;
+            },
+            current, end_offset);
+        if (status != ZX_OK) {
+            return status;
+        }
+        // Report a trailing run of committed pages, which no gap followed.
+        return flush_range(committed_start, committed_len, false);
     }
 
     return ZX_OK;
@@ -581,7 +734,14 @@ zx_status_t VmObjectPaged::WritebackBegin(uint64_t offset, uint64_t len) {
         return ZX_ERR_NOT_SUPPORTED;
     }
 
-    uint64_t end = offset + len;
+    // Nothing at or beyond supply_zero_offset_ can be cleaned. The kernel, not the pager, is
+    // what supplies that range, so the pager has to keep being told it is dirty; cleaning a
+    // page there without moving the boundary past it would hide it from the next writeback.
+    // TODO(OT-293): clean beyond the boundary by advancing it over each page cleaned.
+    if (offset >= supply_zero_offset_) {
+        return ZX_OK;
+    }
+    uint64_t end = fbl::min(offset + len, supply_zero_offset_);
 
     // Transition pages from Dirty to CLEANING.
     page_list_.ForEveryPageInRange(
@@ -595,7 +755,7 @@ zx_status_t VmObjectPaged::WritebackBegin(uint64_t offset, uint64_t len) {
 
     // Unmap the range to force re-faults, which will trigger the dirty trap
     // if a write happens while we're cleaning.
-    RangeChangeUpdateLocked(offset, len);
+    RangeChangeUpdateLocked(offset, end - offset);
 
     return ZX_OK;
 }
@@ -616,7 +776,11 @@ zx_status_t VmObjectPaged::WritebackEnd(uint64_t offset, uint64_t len) {
         return ZX_ERR_OUT_OF_RANGE;
     }
 
-    uint64_t end = offset + len;
+    // Match the range WritebackBegin was willing to start on; see the comment there.
+    if (offset >= supply_zero_offset_) {
+        return ZX_OK;
+    }
+    uint64_t end = fbl::min(offset + len, supply_zero_offset_);
 
     // Transition pages from CLEANING to Clean.
     page_list_.ForEveryPageInRange(
@@ -630,7 +794,7 @@ zx_status_t VmObjectPaged::WritebackEnd(uint64_t offset, uint64_t len) {
         offset, end);
 
     // Unmap to force re-faults and re-apply RO protection to the Clean pages.
-    RangeChangeUpdateLocked(offset, len);
+    RangeChangeUpdateLocked(offset, end - offset);
 
     return ZX_OK;
 }
@@ -1172,8 +1336,10 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
         bool overflowed = add_overflow(parent_offset_, offset, &parent_offset);
         ASSERT(!overflowed);
 
-        // Allow pager-backed parents to request missing pages for clones.
-        uint parent_pf_flags = parent_->is_pager_backed() ? pf_flags
+        // Allow pager-backed parents to request missing pages for clones. A write to this VMO
+        // copies the parent's page rather than writing it, so a pager-backed parent is only ever
+        // read: asking it to write would make it commit a page of its own over its zero content.
+        uint parent_pf_flags = parent_->is_pager_backed() ? pf_flags & ~VMM_PF_FLAG_WRITE
                                                           : pf_flags & ~(VMM_PF_FLAG_FAULT_MASK);
 
         // A write to this VMO copies the parent's page rather than modifying it, so the parent is
@@ -1271,6 +1437,30 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
         return ZX_OK;
     }
 
+    // A page materialized at or beyond supply_zero_offset_ turns kernel-supplied zeroes into
+    // content the pager will own, and it starts out dirty, so it is a clean to dirty transition
+    // like any other and the pager may want to trap it. That holds whoever commits the page: a
+    // write, but also a commit or a pin, as upstream asks for all of them. ReadWriteInternal has
+    // already asked through PrepareForWriteLocked, but the other paths arrive here directly.
+    if (is_source_preserving_page_content() && offset >= supply_zero_offset_ &&
+        page_source_->ShouldTrapDirtyTransitions()) {
+        if (!page_request) {
+            // The caller cannot wait for the pager, as when populating a mapping, and a page here
+            // may not be left clean without breaking the rule the dirty range enumeration relies
+            // on. Leave the gap for a fault that can ask the pager.
+            return ZX_ERR_NOT_FOUND;
+        }
+        VmoDebugInfo vmo_debug_info = {
+            .vmo_ptr = reinterpret_cast<uintptr_t>(this), .vmo_id = 0};
+        zx_status_t status = page_source_->RequestDirtyTransition(page_request->get(), offset,
+                                                                  PAGE_SIZE, vmo_debug_info);
+        if (status != ZX_OK) {
+            return status;
+        }
+        // The transition was synchronous, which a pager never does but the API supports. Fall
+        // through and allocate the page, which is marked dirty below.
+    }
+
     // allocate a page
     if (free_list) {
         p = list_remove_head_type(free_list, vm_page_t, queue_node);
@@ -1299,6 +1489,14 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
 
     zx_status_t status = AddPageLocked(p, offset);
     DEBUG_ASSERT(status == ZX_OK);
+
+    // A page the kernel just materialized at or beyond supply_zero_offset_ holds content the
+    // pager has never seen, so it starts out dirty. Leaving it clean would also break the rule
+    // the dirty range enumeration relies on, that nothing beyond the boundary is clean. A pager
+    // that traps dirty transitions has already allowed this one above.
+    if (is_source_preserving_page_content() && offset >= supply_zero_offset_) {
+        p->flags |= VM_PAGE_PAGER_DIRTY;
+    }
 
     // other mappings may have covered this offset into the vmo, so unmap those ranges
     RangeChangeUpdateLocked(offset, PAGE_SIZE);
@@ -1430,8 +1628,15 @@ zx_status_t VmObjectPaged::CommitRange(uint64_t offset, uint64_t len, uint64_t* 
             for (; o < end; o += PAGE_SIZE) {
                 vm_page_t* p;
                 paddr_t pa;
+                // A page at or beyond supply_zero_offset_ may need a dirty request, which cannot
+                // share the request with a pending batch of reads. Send the reads first; the
+                // retry after they are answered picks up from here.
+                if (batch_pending && o >= supply_zero_offset_) {
+                    break;
+                }
                 // Committing a range only populates pages, so the pager is asked to read them in
-                // but never to dirty them.
+                // but never to dirty them; only a page the kernel materializes past
+                // supply_zero_offset_ asks for a dirty transition.
                 status = GetPageLocked(o, VMM_PF_FLAG_SW_FAULT | VMM_PF_FLAG_WRITE,
                                        DirtyTrackingAction::None, nullptr, &page_request, &p, &pa);
                 if (status == ZX_ERR_NEXT) {
@@ -1685,6 +1890,13 @@ zx_status_t VmObjectPaged::ResizeLocked(uint64_t s) {
             return ZX_ERR_BAD_STATE;
         }
 
+        // The kernel supplies zeroes from supply_zero_offset_ to the end of the VMO, so the
+        // boundary has to come down with the size. Growing back later does not restore it: the
+        // re-grown range holds no pager content either.
+        if (is_source_preserving_page_content() && s < supply_zero_offset_) {
+            supply_zero_offset_ = s;
+        }
+
         // unmap all of the pages in this range on all the mapping regions
         RangeChangeUpdateLocked(start, len);
 
@@ -1796,17 +2008,26 @@ zx_status_t VmObjectPaged::PrepareForWriteLocked(uint64_t offset, uint64_t len,
     const uint64_t start = ROUNDDOWN(offset, PAGE_SIZE);
     end = ROUNDUP(end, PAGE_SIZE);
 
-    // Find the first run of clean pages in the range. Pages that are already dirty need no
-    // request, so they are skipped over, but a missing page has to be read in before it can be
-    // dirtied, so the scan stops there and leaves the read to the per-page fault path.
+    // Find the first run of pages in the range that need a dirty transition. Pages that are
+    // already dirty need no request, so they are skipped over while the run is still empty. What
+    // else needs a request depends on which side of supply_zero_offset_ the offset falls on:
+    //
+    //  - Before the boundary the pager owns the content, so a committed page that is not dirty
+    //    needs one, while a missing page has to be read in before it can be dirtied at all. The
+    //    scan stops there and leaves the read to the per-page fault path.
+    //
+    //  - At and after the boundary the kernel supplies the content as zeroes, so a gap needs one
+    //    too: the pager has to take the range on before a real page can replace those zeroes. A
+    //    committed page there is always dirty already, since nothing beyond the boundary can be
+    //    made clean.
     uint64_t dirty_start = start;
     uint64_t dirty_len = 0;
     for (uint64_t off = start; off < end; off += PAGE_SIZE) {
         const vm_page_t* p = page_list_.GetPage(off);
-        if (!p) {
+        if (!p && off < supply_zero_offset_) {
             break;
         }
-        if (vm_page_is_dirty(p)) {
+        if (p && vm_page_is_dirty(p)) {
             if (dirty_len > 0) {
                 break;
             }
@@ -1828,9 +2049,13 @@ zx_status_t VmObjectPaged::PrepareForWriteLocked(uint64_t offset, uint64_t len,
     }
 
     // The transition was synchronous, which the page source API allows but a user pager never
-    // does. Mark the pages dirty, as the per-page path does for its single page.
+    // does. Mark the pages dirty, as the per-page path does for its single page. A gap beyond
+    // the boundary has no page to mark; the fault path allocates one and marks it dirty.
     for (uint64_t off = dirty_start; off < dirty_start + dirty_len; off += PAGE_SIZE) {
         vm_page_t* p = page_list_.GetPage(off);
+        if (!p) {
+            continue;
+        }
         p->flags |= VM_PAGE_PAGER_DIRTY;
         p->flags = static_cast<uint8_t>(p->flags & ~VM_PAGE_PAGER_CLEANING);
     }

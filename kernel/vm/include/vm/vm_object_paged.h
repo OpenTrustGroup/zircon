@@ -207,6 +207,27 @@ private:
     zx_status_t PrepareForWriteLocked(uint64_t offset, uint64_t len,
                                       LazyPageRequest* page_request) TA_REQ(lock_);
 
+    // Moves supply_zero_offset_ forward over any pages committed immediately after it, within
+    // [start_offset, end_offset). Mirrors VmCowPages::TryAdvanceSupplyZeroOffsetLocked in
+    // upstream: those pages hold content the kernel no longer has to supply as zeroes, and
+    // moving the boundary past them lets them join the dirty range that ends at the boundary
+    // rather than being reported as a separate one. The range bounds cap the work to what the
+    // caller is walking anyway.
+    void TryAdvanceSupplyZeroOffsetLocked(uint64_t start_offset, uint64_t end_offset) TA_REQ(lock_);
+
+    // Materializes a zero page at |offset|, which must currently have no page. Used to replace
+    // the zeroes the kernel supplies beyond supply_zero_offset_ with a real page once the pager
+    // has taken responsibility for the range. With |do_range_update| false the caller drops any
+    // stale translation of |offset| itself, so that a loop can do it once for its whole range.
+    zx_status_t AddZeroPageLocked(uint64_t offset, bool do_range_update = true) TA_REQ(lock_);
+
+    // Upstream's is_source_preserving_page_content(). A content-preserving source (the user
+    // pager) owns the VMO's content, which is what makes the kernel-supplied zeroes beyond
+    // supply_zero_offset_, and dirty tracking over them, meaningful.
+    bool is_source_preserving_page_content() const {
+        return page_source_ && page_source_->properties().is_preserving_page_content;
+    }
+
     // set our offset within our parent
     zx_status_t SetParentOffsetLocked(uint64_t o) TA_REQ(lock_);
 
@@ -238,5 +259,11 @@ private:
     // Pager members.
     fbl::RefPtr<PageSource> page_source_;
     bool page_source_detached_ TA_GUARDED(lock_) = false;
+    // For a content-preserving source, the offset from which the kernel supplies zeroes instead
+    // of asking the pager. It starts at the size, so nothing is implicitly zero to begin with,
+    // and is clipped down when the VMO shrinks. A grow deliberately leaves it behind: the range
+    // the grow opens up has no pager content behind it, so the kernel owns it, and the pager has
+    // to be told about all of it -- gaps included -- as dirty. UINT64_MAX for every other VMO,
+    // which keeps all of them before the boundary and so unaffected.
     uint64_t supply_zero_offset_ TA_GUARDED(lock_) = UINT64_MAX;
 };
