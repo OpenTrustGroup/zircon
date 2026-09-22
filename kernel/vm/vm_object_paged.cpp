@@ -483,11 +483,24 @@ zx_status_t VmObjectPaged::EnumerateDirtyRanges(uint64_t offset, uint64_t len,
     uint64_t dirty_len = 0;
     bool in_dirty_range = false;
 
-    auto flush_range = [&](uint64_t off, uint64_t r_len) {
-        if (r_len > 0) {
-            return dirty_range_fn(off, r_len, false);
+    // |dirty_range_fn| follows the enumeration protocol: it returns ZX_ERR_NEXT to ask for the
+    // next range, ZX_ERR_STOP to end enumeration successfully, and any other error to abort.
+    // |flush_range| translates that into a plain status so the protocol codes are not mistaken
+    // for failures, and records an early stop in |stopped| for the callers below.
+    bool stopped = false;
+    auto flush_range = [&](uint64_t off, uint64_t r_len) -> zx_status_t {
+        if (r_len == 0 || stopped) {
+            return ZX_OK;
         }
-        return ZX_OK;
+        zx_status_t status = dirty_range_fn(off, r_len, false);
+        if (status == ZX_ERR_STOP) {
+            stopped = true;
+            return ZX_OK;
+        }
+        if (status == ZX_ERR_NEXT) {
+            return ZX_OK;
+        }
+        return status;
     };
 
     uint64_t current = start_offset;
@@ -503,6 +516,7 @@ zx_status_t VmObjectPaged::EnumerateDirtyRanges(uint64_t offset, uint64_t len,
                         } else {
                             zx_status_t st = flush_range(dirty_start, dirty_len);
                             if (st != ZX_OK) return st;
+                            if (stopped) return ZX_ERR_STOP;
                             dirty_start = off;
                             dirty_len = PAGE_SIZE;
                         }
@@ -515,6 +529,7 @@ zx_status_t VmObjectPaged::EnumerateDirtyRanges(uint64_t offset, uint64_t len,
                     if (in_dirty_range) {
                         zx_status_t st = flush_range(dirty_start, dirty_len);
                         if (st != ZX_OK) return st;
+                        if (stopped) return ZX_ERR_STOP;
                         in_dirty_range = false;
                         dirty_len = 0;
                     }
@@ -536,7 +551,7 @@ zx_status_t VmObjectPaged::EnumerateDirtyRanges(uint64_t offset, uint64_t len,
 
     if (current < end_offset) {
         // Beyond supply_zero_offset_, everything is dirty.
-        return dirty_range_fn(current, end_offset - current, false);
+        return flush_range(current, end_offset - current);
     }
 
     return ZX_OK;
