@@ -1357,9 +1357,6 @@ TEST(PagerWriteback, SimpleWriteback) {
 }
 
 // Tests that a write after WRITEBACK_BEGIN but before WRITEBACK_END is handled correctly.
-// [PORT-BLOCKED] WritebackBegin does not transition pages to an awaiting-clean state, so a write
-// while writeback is in flight does not generate a dirty request.
-/*
 TEST(PagerWriteback, DirtyDuringWriteback) {
   UserPager pager;
   ASSERT_TRUE(pager.Init());
@@ -1450,12 +1447,8 @@ TEST(PagerWriteback, DirtyDuringWriteback) {
   ASSERT_TRUE(pager.WritebackEndPages(vmo, 0, 1));
   ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
 }
-*/
 
 // Tests that mapping write permissions are cleared as expected on writeback.
-// [PORT-BLOCKED] WritebackBegin does not transition pages to an awaiting-clean state, so a write
-// while writeback is in flight does not generate a dirty request.
-/*
 TEST(PagerWriteback, WritebackWithMapping) {
   UserPager pager;
   ASSERT_TRUE(pager.Init());
@@ -1562,7 +1555,6 @@ TEST(PagerWriteback, WritebackWithMapping) {
   ASSERT_EQ(data, *buf);
   ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
 }
-*/
 
 // Tests that the zero page marker cannot be overwritten by another page, unless written to at which
 // point it is forked.

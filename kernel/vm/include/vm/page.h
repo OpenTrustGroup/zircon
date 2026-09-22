@@ -32,6 +32,12 @@ static_assert((1u << VM_PAGE_STATE_BITS) >= VM_PAGE_STATE_COUNT_, "");
 #define VM_PAGE_PAGER_DIRTY (1 << 0)
 #define VM_PAGE_PAGER_CLEANING (1 << 1)
 
+// Upstream tracks a pager-backed page's writeback state with a three-valued
+// DirtyState enum. The 2018 port encodes the same three states in the two flag
+// bits above: Clean is neither bit set, Dirty is VM_PAGE_PAGER_DIRTY alone, and
+// AwaitingClean is both bits, meaning the page was dirty and a writeback over it
+// is in flight. See vm_page_is_dirty() below for why the distinction matters.
+
 // Forward declaration for the pager-backed page backlink. The 2018 VM has no
 // VmCowPages, so a page's owner backlink is the VmObjectPaged directly (upstream
 // stores a VmCowPages backlink here).
@@ -130,3 +136,15 @@ static_assert(sizeof(vm_page) == 0x28, "");
 
 // helpers
 const char* page_state_to_string(unsigned int state);
+
+// Returns true if the page is Dirty, that is, it holds modifications the pager
+// has not been asked to write back yet. A page in AwaitingClean is deliberately
+// excluded: a writeback over it is already in flight, so a further write must
+// trap and dirty the page again rather than be silently folded into the
+// writeback in progress and lost when it ends. Callers that only need to know
+// whether a page holds content the pager has not stored yet -- dirty range
+// enumeration, eviction, the DONT_NEED hint -- should keep testing
+// VM_PAGE_PAGER_DIRTY directly, since both states carry it.
+inline bool vm_page_is_dirty(const vm_page_t* page) {
+    return (page->flags & VM_PAGE_PAGER_DIRTY) && !(page->flags & VM_PAGE_PAGER_CLEANING);
+}

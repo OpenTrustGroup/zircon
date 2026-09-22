@@ -445,12 +445,16 @@ zx_status_t VmObjectPaged::DirtyPages(uint64_t offset, uint64_t len) {
                 new_dirty_start = off;
             }
 
-            if (p->flags & VM_PAGE_PAGER_DIRTY) {
+            if (vm_page_is_dirty(p)) {
                 flush_new_dirty();
                 new_dirty_start = off + PAGE_SIZE;
                 return ZX_ERR_NEXT;
             }
 
+            // A page in AwaitingClean falls through to here and becomes Dirty again,
+            // because clearing VM_PAGE_PAGER_CLEANING below takes it out of the
+            // writeback in flight. Otherwise the matching WritebackEnd would clean it
+            // and the write that raised this dirty request would be lost.
             p->flags |= VM_PAGE_PAGER_DIRTY;
             p->flags = static_cast<uint8_t>(p->flags & ~VM_PAGE_PAGER_CLEANING);
             new_dirty_len += PAGE_SIZE;
@@ -1128,7 +1132,7 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
     if (p) {
         if ((pf_flags & VMM_PF_FLAG_WRITE) &&
             mark_dirty == DirtyTrackingAction::DirtyAllPagesOnWrite) {
-            if (page_source_ && (p->flags & VM_PAGE_PAGER_DIRTY) == 0 &&
+            if (page_source_ && !vm_page_is_dirty(p) &&
                 page_source_->ShouldTrapDirtyTransitions()) {
                 // if we're writing to a clean page provided by a pager, trap it
                 DEBUG_ASSERT(page_request);
@@ -1802,7 +1806,7 @@ zx_status_t VmObjectPaged::PrepareForWriteLocked(uint64_t offset, uint64_t len,
         if (!p) {
             break;
         }
-        if (p->flags & VM_PAGE_PAGER_DIRTY) {
+        if (vm_page_is_dirty(p)) {
             if (dirty_len > 0) {
                 break;
             }

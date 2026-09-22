@@ -522,10 +522,11 @@ zx_status_t VmMapping::MapRange(size_t offset, size_t len, bool commit) {
             continue;
         }
 
-        // A clean page provided by a pager has to fault again on write, so that the pager can be
-        // asked to dirty it first. Leave such a page out of a writable mapping and let the write
-        // fault populate it.
-        if (page && (page->flags & VM_PAGE_PAGER_DIRTY) == 0 && object_->is_pager_backed() &&
+        // A page provided by a pager that is not dirty has to fault again on write, so that the
+        // pager can be asked to dirty it first. Leave such a page out of a writable mapping and
+        // let the write fault populate it. This covers a page awaiting clean as well as a clean
+        // one, since a write to a page being written back has to be trapped too.
+        if (page && !vm_page_is_dirty(page) && object_->is_pager_backed() &&
             (arch_mmu_flags_ & ARCH_MMU_FLAG_PERM_WRITE)) {
             continue;
         }
@@ -705,8 +706,10 @@ zx_status_t VmMapping::PageFault(vaddr_t va, const uint pf_flags, LazyPageReques
         mmu_flags &= ~ARCH_MMU_FLAG_PERM_WRITE;
     }
 
-    // Map pager-provided clean pages read-only to trap writes.
-    if (page && (page->flags & VM_PAGE_PAGER_DIRTY) == 0 && object_->is_pager_backed()) {
+    // Map a pager-provided page that is not dirty read-only, so a write traps. A page awaiting
+    // clean counts as not dirty here: a writeback over it is in flight, so a write has to be
+    // trapped and the page dirtied again.
+    if (page && !vm_page_is_dirty(page) && object_->is_pager_backed()) {
         mmu_flags &= ~ARCH_MMU_FLAG_PERM_WRITE;
     }
 
