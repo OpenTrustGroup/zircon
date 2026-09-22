@@ -13,6 +13,7 @@
 #include <fbl/macros.h>
 #include <fbl/unique_ptr.h>
 #include <vm/vm.h>
+#include <vm/vm_page_or_marker.h>
 #include <zircon/types.h>
 
 struct vm_page;
@@ -31,82 +32,91 @@ public:
     uint64_t offset() const { return obj_offset_; }
     uint64_t GetKey() const { return obj_offset_; }
 
-    // for every valid page in the node call the passed in function
+    // for every page or marker in the node call the passed in function
     template <typename T>
     zx_status_t ForEveryPage(T func, uint64_t start_offset, uint64_t end_offset) {
-        DEBUG_ASSERT(IS_PAGE_ALIGNED(start_offset) && IS_PAGE_ALIGNED(end_offset));
-        size_t start = 0;
-        size_t end = kPageFanOut;
-        if (start_offset > obj_offset_) {
-            start = (start_offset - obj_offset_) / PAGE_SIZE;
-        }
-        if (end_offset < obj_offset_) {
-            return ZX_ERR_NEXT;
-        }
-        if (end_offset < obj_offset_ + kPageFanOut * PAGE_SIZE) {
-            end = (end_offset - obj_offset_) / PAGE_SIZE;
-        }
-        for (size_t i = start; i < end; i++) {
-            if (pages_[i]) {
-                zx_status_t status = func(pages_[i], obj_offset_ + i * PAGE_SIZE);
-                if (unlikely(status != ZX_ERR_NEXT)) {
-                    return status;
-                }
-            }
-        }
-        return ZX_ERR_NEXT;
+        return ForEveryPage(this, func, start_offset, end_offset);
     }
 
-    // for every valid page in the node call the passed in function
+    // for every page or marker in the node call the passed in function
     template <typename T>
     zx_status_t ForEveryPage(T func, uint64_t start_offset, uint64_t end_offset) const {
-        DEBUG_ASSERT(IS_PAGE_ALIGNED(start_offset) && IS_PAGE_ALIGNED(end_offset));
-        size_t start = 0;
-        size_t end = kPageFanOut;
-        if (start_offset > obj_offset_) {
-            start = (start_offset - obj_offset_) / PAGE_SIZE;
-        }
-        if (end_offset < obj_offset_) {
-            return ZX_ERR_NEXT;
-        }
-        if (end_offset < obj_offset_ + kPageFanOut * PAGE_SIZE) {
-            end = (end_offset - obj_offset_) / PAGE_SIZE;
-        }
-        for (size_t i = start; i < end; i++) {
-            if (pages_[i]) {
-                zx_status_t status = func(pages_[i], obj_offset_ + i * PAGE_SIZE);
-                if (unlikely(status != ZX_ERR_NEXT)) {
-                    return status;
-                }
-            }
-        }
-        return ZX_ERR_NEXT;
+        return ForEveryPage(this, func, start_offset, end_offset);
     }
 
-    vm_page* GetPage(size_t index);
-    vm_page* RemovePage(size_t index);
-    zx_status_t AddPage(vm_page* p, size_t index);
+    // Returns a reference to the slot at |index|, which may be empty, a page, or a marker.
+    const VmPageOrMarker& Lookup(size_t index) const {
+        canary_.Assert();
+        DEBUG_ASSERT(index < kPageFanOut);
+        return pages_[index];
+    }
 
+    VmPageOrMarker& Lookup(size_t index) {
+        canary_.Assert();
+        DEBUG_ASSERT(index < kPageFanOut);
+        return pages_[index];
+    }
+
+    // A node is empty if it holds neither a page nor a marker. A node holding only markers is not
+    // empty: dropping it would lose them.
     bool IsEmpty() const {
-        for (const auto p : pages_) {
-            if (p)
+        for (const auto& p : pages_) {
+            if (!p.IsEmpty()) {
                 return false;
+            }
+        }
+        return true;
+    }
+
+    // Returns true if there are still allocated vm_page_t's owned by this node.
+    bool HasNoPages() const {
+        for (const auto& p : pages_) {
+            if (p.IsPage()) {
+                return false;
+            }
         }
         return true;
     }
 
 private:
+    // Shared by the const and non-const ForEveryPage, so that the slot the callback receives is
+    // const exactly when the node is.
+    template <typename S, typename T>
+    static zx_status_t ForEveryPage(S self, T func, uint64_t start_offset, uint64_t end_offset) {
+        DEBUG_ASSERT(IS_PAGE_ALIGNED(start_offset) && IS_PAGE_ALIGNED(end_offset));
+        size_t start = 0;
+        size_t end = kPageFanOut;
+        if (start_offset > self->obj_offset_) {
+            start = (start_offset - self->obj_offset_) / PAGE_SIZE;
+        }
+        if (end_offset < self->obj_offset_) {
+            return ZX_ERR_NEXT;
+        }
+        if (end_offset < self->obj_offset_ + kPageFanOut * PAGE_SIZE) {
+            end = (end_offset - self->obj_offset_) / PAGE_SIZE;
+        }
+        for (size_t i = start; i < end; i++) {
+            if (!self->pages_[i].IsEmpty()) {
+                zx_status_t status = func(&self->pages_[i], self->obj_offset_ + i * PAGE_SIZE);
+                if (unlikely(status != ZX_ERR_NEXT)) {
+                    return status;
+                }
+            }
+        }
+        return ZX_ERR_NEXT;
+    }
+
     fbl::Canary<fbl::magic("PLST")> canary_;
 
     uint64_t obj_offset_ = 0;
-    vm_page* pages_[kPageFanOut] = {};
+    VmPageOrMarker pages_[kPageFanOut];
 };
 
 // The pre-marker upstream VmPageSpliceList (Fuchsia commit ef9c451ba83) ported to
-// the 2018 tree: it holds raw vm_page_t* in value-type head_/tail_ nodes plus a
-// middle tree, and Pop() returns a vm_page*. F7 later reworked it on top of
-// VmPageOrMarker page slots (Pop() returns a VmPageOrMarker); the 2018 page list
-// has no page markers. See the note on VmPageList::TakePages in vm_page_list.cpp.
+// the 2018 tree: value-type head_/tail_ nodes plus a middle tree, rather than F7's
+// Lookup()/list_skew_ arrangement. The slots hold a VmPageOrMarker as upstream's
+// do, so a zero page marker survives being taken out of one VMO and supplied to
+// another. See the note on VmPageList::TakePages in vm_page_list.cpp.
 class VmPageSpliceList final {
 public:
     VmPageSpliceList();
@@ -114,8 +124,8 @@ public:
     VmPageSpliceList& operator=(VmPageSpliceList&& other);
     ~VmPageSpliceList();
 
-    // Pops the next page off of the splice.
-    vm_page* Pop();
+    // Pops the next page or marker off of the splice.
+    VmPageOrMarker Pop();
 
     // Returns true after the whole collection has been processed by Pop.
     bool IsDone() const { return pos_ >= length_; }
@@ -229,16 +239,14 @@ public:
     }
 
     // Walk the range [start_offset, end_offset), calling |per_page_func| on every
-    // page that is present and |per_gap_func| once per maximal run of offsets that
-    // have no page. Both callbacks follow the enumeration protocol: ZX_ERR_NEXT to
-    // carry on, ZX_ERR_STOP to end the walk, any other value to abort it. A gap is
-    // reported as a half-open [start, end) offset range.
+    // slot that holds a page or a marker and |per_gap_func| once per maximal run of
+    // offsets whose slot is empty. Both callbacks follow the enumeration protocol:
+    // ZX_ERR_NEXT to carry on, ZX_ERR_STOP to end the walk, any other value to abort
+    // it. A gap is reported as a half-open [start, end) offset range.
     //
-    // Upstream walks page slots that can hold a page or a marker, so a gap there
-    // means neither; the 2018 page list stores raw vm_page_t*, so a gap is simply an
-    // offset with no page. The walk is layered on ForEveryPageInRange rather than on
-    // VmPageListNode, because a run of absent offsets can span nodes that are
-    // themselves absent from the tree, which a per-node walk cannot see.
+    // The walk is layered on ForEveryPageInRange rather than on VmPageListNode,
+    // because a run of empty offsets can span nodes that are themselves absent from
+    // the tree, which a per-node walk cannot see.
     template <typename PAGE_FUNC, typename GAP_FUNC>
     zx_status_t ForEveryPageAndGapInRange(PAGE_FUNC per_page_func, GAP_FUNC per_gap_func,
                                           uint64_t start_offset, uint64_t end_offset) {
@@ -246,7 +254,7 @@ public:
         uint64_t expected_off = start_offset;
         bool stopped = false;
         zx_status_t status = ForEveryPageInRange(
-            [&](vm_page* p, uint64_t off) {
+            [&](VmPageOrMarker* p, uint64_t off) {
                 if (off > expected_off) {
                     zx_status_t st = per_gap_func(expected_off, off);
                     if (unlikely(st != ZX_ERR_NEXT)) {
@@ -277,7 +285,24 @@ public:
     }
 
     zx_status_t AddPage(vm_page*, uint64_t offset);
+    // Returns the page at |offset|, or nullptr if the slot is empty or holds a
+    // marker. Callers that have to tell those two apart use Lookup instead.
     vm_page* GetPage(uint64_t offset);
+
+    // Returns the slot at |offset|, or nullptr if no node is allocated for it. A
+    // returned slot may still be empty. The pointer is valid until the list is
+    // destroyed or a page is added to or removed from it.
+    const VmPageOrMarker* Lookup(uint64_t offset) const;
+    VmPageOrMarker* Lookup(uint64_t offset);
+
+    // As Lookup, but allocates the node if there is none. Returns nullptr only if
+    // the allocation fails.
+    VmPageOrMarker* LookupOrAllocate(uint64_t offset);
+
+    // Empties the slot at |offset|, freeing the node if that leaves it empty. A page
+    // is returned to the caller, which takes ownership; a marker is simply dropped.
+    VmPageOrMarker RemoveContent(uint64_t offset);
+
     // Removes the page at |offset| from the list, returning it via |page_out|.
     // Returns true if a page was present. Used by TakePages.
     bool RemovePage(uint64_t offset, vm_page** page_out);

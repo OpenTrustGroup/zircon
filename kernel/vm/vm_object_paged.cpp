@@ -88,11 +88,14 @@ VmObjectPaged::~VmObjectPaged() {
     // Avoid empty page-list teardown on deep COW clone destruction in 2018.
     if (!page_list_.IsEmpty()) {
         page_list_.ForEveryPage(
-            [this](const auto p, uint64_t off) {
-                if (this->is_contiguous()) {
-                    p->object.pin_count--;
+            [this](const VmPageOrMarker* p, uint64_t off) {
+                if (!p->IsPage()) {
+                    return ZX_ERR_NEXT;
                 }
-                ASSERT(p->object.pin_count == 0);
+                if (this->is_contiguous()) {
+                    p->Page()->object.pin_count--;
+                }
+                ASSERT(p->Page()->object.pin_count == 0);
                 return ZX_ERR_NEXT;
             });
 
@@ -491,13 +494,14 @@ zx_status_t VmObjectPaged::DirtyPages(uint64_t offset, uint64_t len) {
         }
     };
     page_list_.ForEveryPageInRange(
-        [&new_dirty_start, &new_dirty_len, &flush_new_dirty](auto* p, uint64_t off) {
+        [&new_dirty_start, &new_dirty_len, &flush_new_dirty](VmPageOrMarker* slot, uint64_t off) {
             if (off != new_dirty_start + new_dirty_len) {
                 flush_new_dirty();
                 new_dirty_start = off;
             }
 
-            if (vm_page_is_dirty(p)) {
+            vm_page_t* p = slot->IsPage() ? slot->Page() : nullptr;
+            if (!p || vm_page_is_dirty(p)) {
                 flush_new_dirty();
                 new_dirty_start = off + PAGE_SIZE;
                 return ZX_ERR_NEXT;
@@ -626,8 +630,10 @@ zx_status_t VmObjectPaged::EnumerateDirtyRanges(uint64_t offset, uint64_t len,
     if (current < supply_zero_offset_) {
         uint64_t range_end = (supply_zero_offset_ < end_offset) ? supply_zero_offset_ : end_offset;
         zx_status_t status = page_list_.ForEveryPageInRange(
-            [&](auto* p, uint64_t off) {
-                bool is_dirty = (p->flags & VM_PAGE_PAGER_DIRTY) != 0;
+            [&](VmPageOrMarker* slot, uint64_t off) {
+                // Before supply_zero_offset_ a marker stands for content the pager already
+                // holds as zero, so it is clean and does not join a dirty range.
+                bool is_dirty = slot->IsPage() && (slot->Page()->flags & VM_PAGE_PAGER_DIRTY) != 0;
                 if (is_dirty) {
                     if (in_dirty_range) {
                         if (off == dirty_start + dirty_len) {
@@ -745,9 +751,9 @@ zx_status_t VmObjectPaged::WritebackBegin(uint64_t offset, uint64_t len) {
 
     // Transition pages from Dirty to CLEANING.
     page_list_.ForEveryPageInRange(
-        [](auto* p, uint64_t off) {
-            if (p->flags & VM_PAGE_PAGER_DIRTY) {
-                p->flags |= VM_PAGE_PAGER_CLEANING;
+        [](VmPageOrMarker* slot, uint64_t off) {
+            if (slot->IsPage() && (slot->Page()->flags & VM_PAGE_PAGER_DIRTY)) {
+                slot->Page()->flags |= VM_PAGE_PAGER_CLEANING;
             }
             return ZX_ERR_NEXT;
         },
@@ -784,8 +790,9 @@ zx_status_t VmObjectPaged::WritebackEnd(uint64_t offset, uint64_t len) {
 
     // Transition pages from CLEANING to Clean.
     page_list_.ForEveryPageInRange(
-        [](auto* p, uint64_t off) {
-            if (p->flags & VM_PAGE_PAGER_CLEANING) {
+        [](VmPageOrMarker* slot, uint64_t off) {
+            if (slot->IsPage() && (slot->Page()->flags & VM_PAGE_PAGER_CLEANING)) {
+                vm_page_t* p = slot->Page();
                 p->flags = static_cast<uint8_t>(p->flags & ~VM_PAGE_PAGER_DIRTY);
                 p->flags = static_cast<uint8_t>(p->flags & ~VM_PAGE_PAGER_CLEANING);
             }
@@ -929,8 +936,10 @@ void VmObjectPaged::Dump(uint depth, bool verbose) {
     AutoLock a(&lock_);
 
     size_t count = 0;
-    page_list_.ForEveryPage([&count](const auto p, uint64_t) {
-        count++;
+    page_list_.ForEveryPage([&count](const VmPageOrMarker* p, uint64_t) {
+        if (p->IsPage()) {
+            count++;
+        }
         return ZX_ERR_NEXT;
     });
 
@@ -942,11 +951,16 @@ void VmObjectPaged::Dump(uint depth, bool verbose) {
            this, user_id_, size_, count, ref_count_debug(), parent_id);
 
     if (verbose) {
-        auto f = [depth](const auto p, uint64_t offset) {
+        auto f = [depth](const VmPageOrMarker* p, uint64_t offset) {
             for (uint i = 0; i < depth + 1; ++i) {
                 printf("  ");
             }
-            printf("offset %#" PRIx64 " page %p paddr %#" PRIxPTR "\n", offset, p, p->paddr());
+            if (p->IsMarker()) {
+                printf("offset %#" PRIx64 " zero page marker\n", offset);
+            } else {
+                printf("offset %#" PRIx64 " page %p paddr %#" PRIxPTR "\n", offset, p->Page(),
+                       p->Page()->paddr());
+            }
             return ZX_ERR_NEXT;
         };
         page_list_.ForEveryPage(f);
@@ -964,8 +978,9 @@ size_t VmObjectPaged::AllocatedPagesInRange(uint64_t offset, uint64_t len) const
     // TODO: Figure out what to do with our parent's pages. If we're a clone,
     // page_list_ only contains pages that we've made copies of.
     page_list_.ForEveryPage(
-        [&count, offset, new_len](const auto p, uint64_t off) {
-            if (off >= offset && off < offset + new_len) {
+        [&count, offset, new_len](const VmPageOrMarker* p, uint64_t off) {
+            // A marker occupies a slot but owns no page, so it is not committed.
+            if (p->IsPage() && off >= offset && off < offset + new_len) {
                 count++;
             }
             return ZX_ERR_NEXT;
@@ -1037,7 +1052,11 @@ void VmObjectPaged::PromoteRangeForReclamationLocked(uint64_t offset, uint64_t l
     // walk to perform. Move each resident page that is neither pinned nor dirty into
     // the DontNeed queue. The always_need bit, if set, is sticky and left untouched.
     page_list_.ForEveryPageInRange(
-        [this](vm_page_t* page, uint64_t off) {
+        [this](VmPageOrMarker* slot, uint64_t off) {
+            if (!slot->IsPage()) {
+                return ZX_ERR_NEXT;
+            }
+            vm_page_t* page = slot->Page();
             if (page->object.get_object() == this && page->object.pin_count == 0 &&
                 (page->flags & VM_PAGE_PAGER_DIRTY) == 0) {
                 pmm_page_queues().MoveToPagerBackedDontNeed(page);
@@ -1063,7 +1082,11 @@ void VmObjectPaged::ProtectRangeFromReclamationLocked(uint64_t offset, uint64_t 
     // queue: upstream relies on the lookup fault having done this, and it ensures a
     // page previously hinted DONT_NEED is no longer a prime eviction candidate.
     page_list_.ForEveryPageInRange(
-        [this](vm_page_t* page, uint64_t off) {
+        [this](VmPageOrMarker* slot, uint64_t off) {
+            if (!slot->IsPage()) {
+                return ZX_ERR_NEXT;
+            }
+            vm_page_t* page = slot->Page();
             if (page->object.get_object() == this) {
                 page->object.always_need = 1;
                 pmm_page_queues().MarkAccessed(page);
@@ -1758,11 +1781,13 @@ zx_status_t VmObjectPaged::PinLocked(uint64_t offset, uint64_t len) {
 
     uint64_t expected_next_off = start_page_offset;
     zx_status_t status = page_list_.ForEveryPageInRange(
-        [&expected_next_off](const auto p, uint64_t off) {
-            if (off != expected_next_off) {
+        [&expected_next_off](const VmPageOrMarker* slot, uint64_t off) {
+            // A marker has no page to pin, so the range is not fully committed.
+            if (off != expected_next_off || !slot->IsPage()) {
                 return ZX_ERR_NOT_FOUND;
             }
 
+            vm_page_t* p = slot->Page();
             DEBUG_ASSERT(p->state == VM_PAGE_STATE_OBJECT);
             if (p->object.pin_count == VM_PAGE_OBJECT_MAX_PIN_COUNT) {
                 return ZX_ERR_UNAVAILABLE;
@@ -1805,11 +1830,12 @@ void VmObjectPaged::UnpinLocked(uint64_t offset, uint64_t len) {
 
     uint64_t expected_next_off = start_page_offset;
     zx_status_t status = page_list_.ForEveryPageInRange(
-        [&expected_next_off](const auto p, uint64_t off) {
-            if (off != expected_next_off) {
+        [&expected_next_off](const VmPageOrMarker* slot, uint64_t off) {
+            if (off != expected_next_off || !slot->IsPage()) {
                 return ZX_ERR_NOT_FOUND;
             }
 
+            vm_page_t* p = slot->Page();
             DEBUG_ASSERT(p->state == VM_PAGE_STATE_OBJECT);
             ASSERT(p->object.pin_count > 0);
             p->object.pin_count--;
@@ -1833,9 +1859,9 @@ bool VmObjectPaged::AnyPagesPinnedLocked(uint64_t offset, size_t len) {
 
     bool found_pinned = false;
     page_list_.ForEveryPageInRange(
-        [&found_pinned, start_page_offset, end_page_offset](const auto p, uint64_t off) {
+        [&found_pinned, start_page_offset, end_page_offset](const VmPageOrMarker* p, uint64_t off) {
             DEBUG_ASSERT(off >= start_page_offset && off < end_page_offset);
-            if (p->object.pin_count > 0) {
+            if (p->IsPage() && p->Page()->object.pin_count > 0) {
                 found_pinned = true;
                 return ZX_ERR_STOP;
             }
@@ -2194,7 +2220,12 @@ zx_status_t VmObjectPaged::Lookup(uint64_t offset, uint64_t len, uint pf_flags,
     uint64_t expected_next_off = start_page_offset;
     zx_status_t status = page_list_.ForEveryPageInRange(
         [&expected_next_off, this, pf_flags, lookup_fn, context,
-         start_page_offset](const auto p, uint64_t off) {
+         start_page_offset](VmPageOrMarker* p, uint64_t off) {
+            // A marker has no page to hand back, so skip it. The missing offsets are filled in
+            // by GetPageLocked when the next page is reached, or after the walk if none is.
+            if (!p->IsPage()) {
+                return ZX_ERR_NEXT;
+            }
 
             // If some page was missing from our list, run the more expensive
             // GetPageLocked to see if our parent has it.
@@ -2219,7 +2250,7 @@ zx_status_t VmObjectPaged::Lookup(uint64_t offset, uint64_t len, uint pf_flags,
             }
 
             const size_t index = (off - start_page_offset) / PAGE_SIZE;
-            paddr_t pa = p->paddr();
+            paddr_t pa = p->Page()->paddr();
             zx_status_t status = lookup_fn(context, off, index, pa);
             if (status != ZX_OK) {
                 if (unlikely(status == ZX_ERR_NEXT || status == ZX_ERR_STOP)) {

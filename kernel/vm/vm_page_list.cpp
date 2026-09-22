@@ -30,17 +30,14 @@ inline uint64_t offset_to_node_index(uint64_t offset) {
     return (offset >> PAGE_SIZE_SHIFT) % VmPageListNode::kPageFanOut;
 }
 
-// Move the pages out of the (assumed empty) |dest| node's slots into |src|'s.
+// Move the contents out of |src|'s slots into the (assumed empty) |dest| node's.
 // VmPageListNode is not movable (it lives in an intrusive tree), so the splice
 // list transfers node contents rather than moving the nodes themselves.
 inline void move_vm_page_list_node(VmPageListNode* dest, VmPageListNode* src) {
     ASSERT(dest->IsEmpty());
 
     for (unsigned i = 0; i < VmPageListNode::kPageFanOut; i++) {
-        vm_page* page = src->RemovePage(i);
-        if (page) {
-            dest->AddPage(page, i);
-        }
+        dest->Lookup(i) = ktl::move(src->Lookup(i));
     }
 }
 
@@ -55,37 +52,9 @@ VmPageListNode::~VmPageListNode() {
     LTRACEF("%p offset %#" PRIx64 "\n", this, obj_offset_);
     canary_.Assert();
 
-    for (__UNUSED auto p : pages_) {
-        DEBUG_ASSERT(p == nullptr);
+    for (__UNUSED auto& p : pages_) {
+        DEBUG_ASSERT(p.IsEmpty());
     }
-}
-
-vm_page* VmPageListNode::GetPage(size_t index) {
-    canary_.Assert();
-    DEBUG_ASSERT(index < kPageFanOut);
-    return pages_[index];
-}
-
-vm_page* VmPageListNode::RemovePage(size_t index) {
-    canary_.Assert();
-    DEBUG_ASSERT(index < kPageFanOut);
-
-    auto p = pages_[index];
-    if (!p)
-        return nullptr;
-
-    pages_[index] = nullptr;
-
-    return p;
-}
-
-zx_status_t VmPageListNode::AddPage(vm_page* p, size_t index) {
-    canary_.Assert();
-    DEBUG_ASSERT(index < kPageFanOut);
-    if (pages_[index])
-        return ZX_ERR_ALREADY_EXISTS;
-    pages_[index] = p;
-    return ZX_OK;
 }
 
 VmPageList::VmPageList() {
@@ -97,71 +66,90 @@ VmPageList::~VmPageList() {
     DEBUG_ASSERT(list_.is_empty());
 }
 
-zx_status_t VmPageList::AddPage(vm_page* p, uint64_t offset) {
-    uint64_t node_offset = ROUNDDOWN(offset, PAGE_SIZE * VmPageListNode::kPageFanOut);
-    size_t index = (offset >> PAGE_SIZE_SHIFT) % VmPageListNode::kPageFanOut;
-
-    LTRACEF_LEVEL(2, "%p page %p, offset %#" PRIx64 " node_offset %#" PRIx64 " index %zu\n", this, p, offset,
-                  node_offset, index);
-
-    // lookup the tree node that holds this page
-    auto pln = list_.find(node_offset);
+const VmPageOrMarker* VmPageList::Lookup(uint64_t offset) const {
+    auto pln = list_.find(offset_to_node_offset(offset));
     if (!pln.IsValid()) {
-        fbl::AllocChecker ac;
-        fbl::unique_ptr<VmPageListNode> pl =
-            fbl::unique_ptr<VmPageListNode>(new (&ac) VmPageListNode(node_offset));
-        if (!ac.check())
-            return ZX_ERR_NO_MEMORY;
+        return nullptr;
+    }
+    return &pln->Lookup(offset_to_node_index(offset));
+}
 
-        LTRACEF("allocating new inner node %p\n", pl.get());
-        __UNUSED auto status = pl->AddPage(p, index);
-        DEBUG_ASSERT(status == ZX_OK);
+VmPageOrMarker* VmPageList::Lookup(uint64_t offset) {
+    auto pln = list_.find(offset_to_node_offset(offset));
+    if (!pln.IsValid()) {
+        return nullptr;
+    }
+    return &pln->Lookup(offset_to_node_index(offset));
+}
 
-        list_.insert(ktl::move(pl));
-    } else {
-        pln->AddPage(p, index);
+VmPageOrMarker* VmPageList::LookupOrAllocate(uint64_t offset) {
+    uint64_t node_offset = offset_to_node_offset(offset);
+    size_t index = offset_to_node_index(offset);
+
+    auto pln = list_.find(node_offset);
+    if (pln.IsValid()) {
+        return &pln->Lookup(index);
     }
 
+    fbl::AllocChecker ac;
+    fbl::unique_ptr<VmPageListNode> pl =
+        fbl::unique_ptr<VmPageListNode>(new (&ac) VmPageListNode(node_offset));
+    if (!ac.check()) {
+        return nullptr;
+    }
+
+    LTRACEF("allocating new inner node %p\n", pl.get());
+    VmPageOrMarker* slot = &pl->Lookup(index);
+    list_.insert(ktl::move(pl));
+    return slot;
+}
+
+VmPageOrMarker VmPageList::RemoveContent(uint64_t offset) {
+    auto pln = list_.find(offset_to_node_offset(offset));
+    if (!pln.IsValid()) {
+        return VmPageOrMarker::Empty();
+    }
+
+    VmPageOrMarker content = ktl::move(pln->Lookup(offset_to_node_index(offset)));
+    // If that was the last thing in the node, remove the node from the tree.
+    if (pln->IsEmpty()) {
+        LTRACEF_LEVEL(2, "%p freeing the list node\n", this);
+        list_.erase(*pln);
+    }
+    return content;
+}
+
+zx_status_t VmPageList::AddPage(vm_page* p, uint64_t offset) {
+    LTRACEF_LEVEL(2, "%p page %p, offset %#" PRIx64 "\n", this, p, offset);
+
+    VmPageOrMarker* slot = LookupOrAllocate(offset);
+    if (!slot) {
+        return ZX_ERR_NO_MEMORY;
+    }
+    if (!slot->IsEmpty()) {
+        return ZX_ERR_ALREADY_EXISTS;
+    }
+    *slot = VmPageOrMarker::Page(p);
     return ZX_OK;
 }
 
 vm_page* VmPageList::GetPage(uint64_t offset) {
-    uint64_t node_offset = ROUNDDOWN(offset, PAGE_SIZE * VmPageListNode::kPageFanOut);
-    size_t index = (offset >> PAGE_SIZE_SHIFT) % VmPageListNode::kPageFanOut;
+    LTRACEF_LEVEL(2, "%p offset %#" PRIx64 "\n", this, offset);
 
-    LTRACEF_LEVEL(2, "%p offset %#" PRIx64 " node_offset %#" PRIx64 " index %zu\n", this, offset, node_offset,
-                  index);
-
-    // lookup the tree node that holds this page
-    auto pln = list_.find(node_offset);
-    if (!pln.IsValid()) {
-        return nullptr;
-    }
-
-    return pln->GetPage(index);
+    const VmPageOrMarker* slot = Lookup(offset);
+    return (slot && slot->IsPage()) ? slot->Page() : nullptr;
 }
 
 zx_status_t VmPageList::FreePage(uint64_t offset) {
-    uint64_t node_offset = ROUNDDOWN(offset, PAGE_SIZE * VmPageListNode::kPageFanOut);
-    size_t index = (offset >> PAGE_SIZE_SHIFT) % VmPageListNode::kPageFanOut;
+    LTRACEF_LEVEL(2, "%p offset %#" PRIx64 "\n", this, offset);
 
-    LTRACEF_LEVEL(2, "%p offset %#" PRIx64 " node_offset %#" PRIx64 " index %zu\n", this, offset, node_offset,
-                  index);
-
-    // lookup the tree node that holds this page
-    auto pln = list_.find(node_offset);
-    if (!pln.IsValid()) {
+    if (!Lookup(offset)) {
         return ZX_ERR_NOT_FOUND;
     }
 
-    // free this page
-    auto page = pln->RemovePage(index);
-    if (page) {
-        // if it was the last page in the node, remove the node from the tree
-        if (pln->IsEmpty()) {
-            LTRACEF_LEVEL(2, "%p freeing the list node\n", this);
-            list_.erase(*pln);
-        }
+    VmPageOrMarker content = RemoveContent(offset);
+    if (content.IsPage()) {
+        vm_page* page = content.ReleasePage();
 
         // The page is leaving this VMO's live page list; take it out of its page
         // queue before its queue_node is reused by the pmm free path. Use the
@@ -183,19 +171,25 @@ size_t VmPageList::FreeAllPages() {
 
     size_t count = 0;
 
-    // per page get a reference to the page pointer inside the page list node
-    auto per_page_func = [&](vm_page*& p, uint64_t offset) {
+    // per slot get a reference to the page pointer inside the page list node
+    auto per_page_func = [&](VmPageOrMarker* slot, uint64_t offset) {
+        if (slot->IsPage()) {
+            vm_page* p = slot->ReleasePage();
 
-        // The page is leaving this VMO's live page list. It must be taken out of its
-        // page queue before its queue_node is reused below to build the pmm free
-        // list, otherwise the queue would be corrupted. Use the tolerant variant as
-        // non-object pages (e.g. wired pages from CreateFromROData) are never queued.
-        pmm_page_queues().RemoveIfQueued(p);
+            // The page is leaving this VMO's live page list. It must be taken out of its
+            // page queue before its queue_node is reused below to build the pmm free
+            // list, otherwise the queue would be corrupted. Use the tolerant variant as
+            // non-object pages (e.g. wired pages from CreateFromROData) are never queued.
+            pmm_page_queues().RemoveIfQueued(p);
 
-        // add the page to our list and null out the inner node
-        list_add_tail(&list, &p->queue_node);
-        p = nullptr;
-        count++;
+            // add the page to our list
+            list_add_tail(&list, &p->queue_node);
+            count++;
+        } else {
+            // A marker holds no page, so there is nothing to free; just empty the slot so
+            // the nodes can be dropped below.
+            slot->ReleaseMarker();
+        }
         return ZX_ERR_NEXT;
     };
 
@@ -259,52 +253,50 @@ VmPageSpliceList VmPageList::TakePages(uint64_t offset, uint64_t length) {
 bool VmPageList::RemovePage(uint64_t offset, vm_page** page_out) {
     DEBUG_ASSERT(page_out);
 
-    uint64_t node_offset = offset_to_node_offset(offset);
-    size_t index = offset_to_node_index(offset);
+    LTRACEF_LEVEL(2, "%p offset %#" PRIx64 "\n", this, offset);
 
-    LTRACEF_LEVEL(2, "%p offset %#" PRIx64 " node_offset %#" PRIx64 " index %zu\n", this, offset,
-                  node_offset, index);
-
-    // lookup the tree node that holds this page
-    auto pln = list_.find(node_offset);
-    if (!pln.IsValid()) {
+    const VmPageOrMarker* slot = Lookup(offset);
+    if (!slot || !slot->IsPage()) {
         return false;
     }
 
-    // free this page
-    auto page = pln->RemovePage(index);
-    if (page) {
-        // if it was the last page in the node, remove the node from the tree
-        if (pln->IsEmpty()) {
-            LTRACEF_LEVEL(2, "%p freeing the list node\n", this);
-            list_.erase(*pln);
-        }
+    vm_page* page = RemoveContent(offset).ReleasePage();
 
-        // The page is being removed from this VMO's live page list (directly, or on
-        // behalf of TakePages, which then owns it in a splice list). Take it out of
-        // its page queue here so the caller receives a page that is no longer queued
-        // and whose queue_node is free to reuse. Use the tolerant variant as
-        // non-object pages are never queued.
-        pmm_page_queues().RemoveIfQueued(page);
+    // The page is being removed from this VMO's live page list (directly, or on
+    // behalf of TakePages, which then owns it in a splice list). Take it out of
+    // its page queue here so the caller receives a page that is no longer queued
+    // and whose queue_node is free to reuse. Use the tolerant variant as
+    // non-object pages are never queued.
+    pmm_page_queues().RemoveIfQueued(page);
 
-        *page_out = page;
-        return true;
-    } else {
-        return false;
-    }
+    *page_out = page;
+    return true;
 }
 
+// The live TakePages moves VmPageOrMarker slots rather than pages, so that a zero
+// page marker survives being spliced out of one VMO and supplied to another. It
+// still does not follow F7's list_skew_ for child lists, which this page list has
+// no equivalent of.
 VmPageSpliceList VmPageList::TakePages(uint64_t offset, uint64_t length) {
     VmPageSpliceList res(offset, length);
     const uint64_t end = offset + length;
 
+    // Takes whatever is at |off| out of the live page list. A page is leaving for the splice
+    // list, which is not part of any VMO's page queue, so dequeue it on the way out; otherwise
+    // a taken page stays linked in the source queue and a later SupplyPages that re-adds it
+    // corrupts the queue lists.
+    auto take = [this](uint64_t off) {
+        VmPageOrMarker content = RemoveContent(off);
+        if (content.IsPage()) {
+            pmm_page_queues().RemoveIfQueued(content.Page());
+        }
+        return content;
+    };
+
     // If we can't take the whole node at the start of the range,
     // the shove the pages into the splice list head_ node.
     while (offset_to_node_index(offset) != 0 && offset < end) {
-        vm_page_t* page;
-        if (RemovePage(offset, &page)) {
-            res.head_.AddPage(page, offset_to_node_index(offset));
-        }
+        res.head_.Lookup(offset_to_node_index(offset)) = take(offset);
         offset += PAGE_SIZE;
     }
 
@@ -313,14 +305,13 @@ VmPageSpliceList VmPageList::TakePages(uint64_t offset, uint64_t length) {
     while (offset_to_node_offset(offset) != offset_to_node_offset(end)) {
         fbl::unique_ptr<VmPageListNode> node = list_.erase(offset_to_node_offset(offset));
         if (node) {
-            // The whole node is leaving the live page list into the splice list, which is
-            // not part of any VMO's page queue. A bulk node move bypasses the per-offset
-            // RemovePage path, so dequeue each page here to keep the page queues consistent;
-            // otherwise a taken page stays linked in the source queue and a later SupplyPages
-            // that re-adds it corrupts the queue lists.
+            // A bulk node move bypasses the per-offset path above, so dequeue each page here
+            // for the same reason.
             node->ForEveryPage(
-                [](vm_page*& p, uint64_t) {
-                    pmm_page_queues().RemoveIfQueued(p);
+                [](VmPageOrMarker* p, uint64_t) {
+                    if (p->IsPage()) {
+                        pmm_page_queues().RemoveIfQueued(p->Page());
+                    }
                     return ZX_ERR_NEXT;
                 },
                 node->offset(), node->offset() + PAGE_SIZE * VmPageListNode::kPageFanOut);
@@ -331,10 +322,7 @@ VmPageSpliceList VmPageList::TakePages(uint64_t offset, uint64_t length) {
 
     // Move any remaining pages into the splice list tail_ node.
     while (offset < end) {
-        vm_page_t* page;
-        if (RemovePage(offset, &page)) {
-            res.tail_.AddPage(page, offset_to_node_index(offset));
-        }
+        res.tail_.Lookup(offset_to_node_index(offset)) = take(offset);
         offset += PAGE_SIZE;
     }
 
@@ -375,43 +363,41 @@ VmPageSpliceList::~VmPageSpliceList() {
 }
 
 void VmPageSpliceList::FreeAllPages() {
-    // Free any pages owned by the splice list.
+    // Free any pages owned by the splice list. A marker owns nothing, so popping it is enough.
     while (!IsDone()) {
-        auto page = Pop();
-        if (page) {
-            pmm_free_page(page);
+        VmPageOrMarker page = Pop();
+        if (page.IsPage()) {
+            pmm_free_page(page.ReleasePage());
         }
     }
 }
 
-vm_page* VmPageSpliceList::Pop() {
+VmPageOrMarker VmPageSpliceList::Pop() {
     if (IsDone()) {
         DEBUG_ASSERT_MSG(false, "Popped from empty splice list");
-        return nullptr;
+        return VmPageOrMarker::Empty();
     }
 
     const uint64_t cur_offset = offset_ + pos_;
     const auto cur_node_idx = offset_to_node_index(cur_offset);
     const auto cur_node_offset = offset_to_node_offset(cur_offset);
 
-    vm_page* res;
+    VmPageOrMarker res;
     if (offset_to_node_index(offset_) != 0
             && offset_to_node_offset(offset_) == cur_node_offset) {
         // If the original offset means that pages were placed in head_
         // and the current offset points to the same node, look there.
-        res = head_.RemovePage(cur_node_idx);
+        res = ktl::move(head_.Lookup(cur_node_idx));
     } else if (cur_node_offset != offset_to_node_offset(offset_ + length_)) {
         // If the current offset isn't pointing to the tail node,
         // look in the middle tree.
         auto middle_node = middle_.find(cur_node_offset);
         if (middle_node.IsValid()) {
-            res = middle_node->RemovePage(cur_node_idx);
-        } else {
-            res = nullptr;
+            res = ktl::move(middle_node->Lookup(cur_node_idx));
         }
     } else {
         // If none of the other cases, we're in the tail_.
-        res = tail_.RemovePage(cur_node_idx);
+        res = ktl::move(tail_.Lookup(cur_node_idx));
     }
 
     pos_ += PAGE_SIZE;
