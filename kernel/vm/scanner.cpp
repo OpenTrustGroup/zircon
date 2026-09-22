@@ -21,10 +21,12 @@
 //
 // The aging and lru threads rotate the pager-backed queues on a timer, so a page
 // that is not touched for a few aging intervals drifts into the oldest queues and
-// becomes a candidate for eviction. Eviction itself stays synchronous: there is
-// no eviction thread in this port, so pages are only reclaimed when the `scanner
-// reclaim` console command runs. What the threads add is age information that is
-// maintained continuously rather than only while a reclaim command is in flight.
+// becomes a candidate for eviction. Eviction runs only when something asks for
+// it, which here is the `scanner reclaim` console commands. The evictor starts
+// its own thread, as upstream does, but nothing in this tree asks it for
+// asynchronous or continuous eviction. What the aging threads add is age
+// information that is maintained continuously rather than only while an
+// eviction is in flight.
 //
 // The aging interval and active ratio knobs use the same names and defaults as
 // the upstream boot options. Aging can effectively be turned off by setting the
@@ -58,22 +60,23 @@ static int cmd_scanner(int argc, const cmd_args* argv, uint32_t flags) {
   } else if (!strcmp(argv[1].str, "reclaim_all")) {
     // Evict everything evictable, including the newest non-active pages.
     uint64_t pages = pmm_evictor().EvictOneShotSynchronous(
-        UINT64_MAX, Evictor::EvictionLevel::IncludeNewest);
+        UINT64_MAX, Evictor::EvictionLevel::IncludeNewest, Evictor::Output::Print);
     printf("Evicted %lu pages\n", pages);
   } else if (!strcmp(argv[1].str, "reclaim")) {
     if (argc < 3) {
       printf("not enough arguments\n");
       goto usage;
     }
-    // target_pages = MB * (1 MB / PAGE_SIZE). The optional "only_old" argument
-    // restricts eviction to the oldest queues (where DONT_NEED-hinted pages
-    // live); otherwise all but the active queues are considered.
-    uint64_t target_pages = argv[2].u * (MB / PAGE_SIZE);
+    // The evictor takes a byte count. The optional "only_old" argument restricts
+    // eviction to the oldest queues (where DONT_NEED-hinted pages live);
+    // otherwise all but the active queues are considered.
+    uint64_t target_bytes = argv[2].u * MB;
     Evictor::EvictionLevel level = Evictor::EvictionLevel::IncludeNewest;
     if (argc >= 4 && !strcmp(argv[3].str, "only_old")) {
       level = Evictor::EvictionLevel::OnlyOldest;
     }
-    uint64_t pages = pmm_evictor().EvictOneShotSynchronous(target_pages, level);
+    uint64_t pages =
+        pmm_evictor().EvictOneShotSynchronous(target_bytes, level, Evictor::Output::Print);
     printf("Evicted %lu pages\n", pages);
   } else {
     printf("unknown command\n");
