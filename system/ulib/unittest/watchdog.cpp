@@ -35,6 +35,21 @@ constexpr int WATCHDOG_TICK_SECONDS = 1;
 // Value stored in |active_timeout_seconds| to indicate test is not running.
 constexpr int WATCHDOG_TIMEOUT_NOT_RUNNING = INT_MAX;
 
+// The clock used to measure how long a test has been running. It must be
+// monotonic. On Zircon CLOCK_REALTIME maps to ZX_CLOCK_UTC, which reads near
+// zero early in boot and then jumps forward by the whole epoch once UTC is set.
+// A test running across that jump appears to have been running for decades and
+// is killed, which looks exactly like a hang but is not reproducible.
+//
+// Only the elapsed time uses this clock. The tick deadline below stays on
+// CLOCK_REALTIME, the clock a default-initialized condition variable uses,
+// because selecting another one needs pthread_condattr_setclock, which this
+// library cannot rely on: it is also built as a hostlib, and macOS does not
+// implement it. A realtime jump can only make one tick fire early or late,
+// which costs nothing, since whether the test timed out is decided from the
+// monotonic elapsed time.
+constexpr clockid_t WATCHDOG_ELAPSED_CLOCK = CLOCK_MONOTONIC;
+
 // This can be overridden by the user by setting env var WATCHDOG_ENV_NAME.
 static int base_timeout_seconds = DEFAULT_BASE_TIMEOUT_SECONDS;
 
@@ -132,6 +147,7 @@ static void* watchdog_thread_func(void* arg) {
         }
 
         struct timespec delay;
+        // The condition variable's clock, not WATCHDOG_ELAPSED_CLOCK; see above.
         clock_gettime(CLOCK_REALTIME, &delay);
         delay.tv_sec += WATCHDOG_TICK_SECONDS;
         // If compiled with #define NDEBUG the assert essentially goes away.
@@ -143,7 +159,7 @@ static void* watchdog_thread_func(void* arg) {
         assert(result == 0 || result == ETIMEDOUT);
 
         struct timespec now;
-        clock_gettime(CLOCK_REALTIME, &now);
+        clock_gettime(WATCHDOG_ELAPSED_CLOCK, &now);
         uint64_t now_nanos = timespec_to_nanoseconds(&now);
         assert (now_nanos >= test_start_time);
         uint64_t elapsed_nanos = now_nanos - test_start_time;
@@ -193,7 +209,7 @@ void watchdog_start(test_type_t type, const char* name) {
         test_name = name;
         active_timeout_seconds = test_timeout_for_type(type);
         struct timespec now;
-        clock_gettime(CLOCK_REALTIME, &now);
+        clock_gettime(WATCHDOG_ELAPSED_CLOCK, &now);
         test_start_time = timespec_to_nanoseconds(&now);
         pthread_mutex_unlock(&mutex);
     }
