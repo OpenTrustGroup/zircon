@@ -22,11 +22,11 @@
 // The aging and lru threads rotate the pager-backed queues on a timer, so a page
 // that is not touched for a few aging intervals drifts into the oldest queues and
 // becomes a candidate for eviction. Eviction runs only when something asks for
-// it, which here is the `scanner reclaim` console commands. The evictor starts
-// its own thread, as upstream does, but nothing in this tree asks it for
-// asynchronous or continuous eviction. What the aging threads add is age
-// information that is maintained continuously rather than only while an
-// eviction is in flight.
+// it: the OOM thread under memory pressure, or the `scanner reclaim` console
+// commands. The evictor starts its own thread, as upstream does, but nothing in
+// this tree asks it for asynchronous or continuous eviction. What the aging
+// threads add is age information that is maintained continuously rather than
+// only while an eviction is in flight.
 //
 // The aging interval and active ratio knobs use the same names and defaults as
 // the upstream boot options. Aging can effectively be turned off by setting the
