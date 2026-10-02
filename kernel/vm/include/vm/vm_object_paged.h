@@ -163,7 +163,10 @@ private:
 
     // add a page to the object
     zx_status_t AddPage(vm_page_t* p, uint64_t offset);
-    zx_status_t AddPageLocked(vm_page_t* p, uint64_t offset) TA_REQ(lock_);
+    // |zero_fork| says the page is a private copy the fault path has just made of
+    // content that was all zeroes, making it a candidate for the scanner to dedup
+    // back to a marker. See AddPageToPageQueuesLocked.
+    zx_status_t AddPageLocked(vm_page_t* p, uint64_t offset, bool zero_fork = false) TA_REQ(lock_);
 
     // Overload accepting a VmPageOrMarker, so a zero page marker can be stored as
     // well as a page. On success |p| is left empty, the slot having taken what it
@@ -184,7 +187,12 @@ private:
     // placed in the unswappable queue. Non-OBJECT pages (e.g. wired pages inserted by
     // CreateFromROData) are skipped, matching the page-queue invariant that only
     // object pages are classified.
-    void AddPageToPageQueuesLocked(vm_page_t* p, uint64_t offset) TA_REQ(lock_);
+    // A |zero_fork| page goes instead into the unswappable zero fork queue, which is
+    // where the scanner looks for pages it can dedup back to a marker. The queue is a
+    // hint only: the page is unswappable either way, and the scanner revalidates the
+    // contents under the VMO lock before deduping.
+    void AddPageToPageQueuesLocked(vm_page_t* p, uint64_t offset, bool zero_fork = false)
+        TA_REQ(lock_);
 
     // Moves resident pages in the range into the DontNeed page queue so they are
     // reclaimed ahead of other pager-backed pages. Best effort: only applies to

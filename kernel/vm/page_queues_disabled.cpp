@@ -9,9 +9,8 @@
 // pager no page is ever pager-backed, so every queue is permanently empty and
 // the classification work on the page insert/remove path is pure overhead. This
 // translation unit keeps the PageQueues type -- so vm_page_list.cpp and
-// vm_object_paged.cpp compile with no #ifdef in them -- and gives the five
-// methods they call empty bodies, which the optimizer then removes from the
-// callers.
+// vm_object_paged.cpp compile with no #ifdef in them -- and gives the methods
+// they call empty bodies, which the optimizer then removes from the callers.
 //
 // page_queues.cpp, evictor.cpp and scanner.cpp all leave the build together
 // (see rules.mk): the evictor reclaims only what the queues classify, and the
@@ -36,6 +35,12 @@ bool PageQueues::RemoveIfQueued(vm_page_t* page) {
 void PageQueues::SetUnswappable(vm_page_t* page) {}
 
 void PageQueues::SetPagerBacked(vm_page_t* page, VmObjectPaged* object, uint64_t page_offset) {}
+
+void PageQueues::SetUnswappableZeroFork(vm_page_t* page, VmObjectPaged* object,
+                                        uint64_t page_offset) {}
+
+void PageQueues::MoveToUnswappableZeroFork(vm_page_t* page, VmObjectPaged* object,
+                                           uint64_t page_offset) {}
 
 void PageQueues::MoveToPagerBackedDontNeed(vm_page_t* page) {}
 

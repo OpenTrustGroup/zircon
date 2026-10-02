@@ -139,6 +139,16 @@ class PageQueues {
   // given in SetPagerBacked apply.
   void MoveToPagerBackedDontNeed(vm_page_t* page);
 
+  // Place page in the unswappable zero forked queue. Must not already be in a page queue. Same
+  // rules for back pointers apply as for SetPagerBacked.
+  void SetUnswappableZeroFork(vm_page_t* page, VmObjectPaged* object, uint64_t page_offset);
+  // Moves page from whichever queue it is currently in, to the unswappable zero forked queue. Same
+  // rules for back pointers apply as for SetPagerBacked.
+  void MoveToUnswappableZeroFork(vm_page_t* page, VmObjectPaged* object, uint64_t page_offset);
+
+  // The two zero-fork operations above are now live, taking the VmObjectPaged a 2018 backlink
+  // points at; the snapshot below still preserves them as upstream declares them. The dirty
+  // tracking operations remain cut.
   // [PORT-BLOCKED] Dirty-tracking and zero-fork queue ops depend on VmCowPages
   // dirty/zero-fork APIs that 2018 lacks; the queue slots remain (see PageQueue
   // enum) but their public operations are cut for this inert stage. Stage 3+
@@ -235,6 +245,14 @@ class PageQueues {
   // not modified.
   ktl::optional<VmoBacklink> PeekPagerBacked(size_t lowest_queue);
 
+  // Moves a page from from the unswappable zero fork queue into the unswappable queue and returns
+  // the backlink information. If the zero fork queue is empty then a nullopt is returned, otherwise
+  // if it has_value the vmo field may be null to indicate that the vmo is running its destructor
+  // (see VmoBacklink for more details).
+  ktl::optional<VmoBacklink> PopUnswappableZeroFork();
+
+  // PopUnswappableZeroFork above is now live; the snapshot below still preserves it as upstream
+  // has it, beside the loaned-page reclaim that remains cut.
   // [PORT-BLOCKED] Loaned-page reclaim uses VmCowPagesContainer, which has no 2018
   // analogue; cut for this stage. Zero-fork pop likewise depends on cut zero-fork
   // queue ops. Both are preserved here for re-diffing.

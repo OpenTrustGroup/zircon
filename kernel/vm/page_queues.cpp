@@ -892,6 +892,23 @@ void PageQueues::MoveToPagerBackedDontNeed(vm_page_t* page) {
                             PageQueuePagerBackedDontNeed);
 }
 
+void PageQueues::SetUnswappableZeroFork(vm_page_t* page, VmObjectPaged* object,
+                                        uint64_t page_offset) {
+  Guard<CriticalMutex> guard{&lock_};
+  DEBUG_ASSERT(object);
+  SetQueueBacklinkLocked(page, object, page_offset, PageQueueUnswappableZeroFork);
+}
+
+void PageQueues::MoveToUnswappableZeroFork(vm_page_t* page, VmObjectPaged* object,
+                                           uint64_t page_offset) {
+  Guard<CriticalMutex> guard{&lock_};
+  DEBUG_ASSERT(object);
+  MoveToQueueBacklinkLocked(page, object, page_offset, PageQueueUnswappableZeroFork);
+}
+
+// The two zero-fork operations above are now live against the VmObjectPaged a 2018 backlink
+// points at; the snapshot below still preserves them as upstream has them. The dirty tracking
+// operations remain cut.
 // [PORT-BLOCKED] Dirty-tracking and zero-fork queue operations depend on VmCowPages
 // dirty/zero-fork APIs absent in 2018. Their queue enum slots remain, but these
 // public operations are cut for this stage (see page_queues.h).
@@ -1102,6 +1119,30 @@ bool PageQueues::DebugPageIsAnyUnswappable(const vm_page_t* page) const {
   return DebugPageIsUnswappable(page) || DebugPageIsUnswappableZeroFork(page);
 }
 
+ktl::optional<PageQueues::VmoBacklink> PageQueues::PopUnswappableZeroFork() {
+  Guard<CriticalMutex> guard{&lock_};
+
+  vm_page_t* page =
+      list_peek_tail_type(&page_queues_[PageQueueUnswappableZeroFork], vm_page_t, queue_node);
+  if (!page) {
+    return ktl::nullopt;
+  }
+
+  VmObjectPaged* vmo = reinterpret_cast<VmObjectPaged*>(page->object.get_object());
+  uint64_t page_offset = page->object.get_page_offset();
+  DEBUG_ASSERT(vmo);
+  MoveToQueueLocked(page, PageQueueUnswappable);
+
+  // We may be racing with destruction of VMO. As we currently hold our lock we know that our
+  // back pointer is correct in so far as the VmObjectPaged has not yet had completed running its
+  // destructor, so we know it is safe to attempt to upgrade it to a RefPtr. If upgrading fails
+  // we assume the page is about to be removed from the page queue once the VMO destructor gets
+  // a chance to run.
+  return VmoBacklink{fbl::internal::MakeRefPtrUpgradeFromRaw(vmo, lock_), page, page_offset};
+}
+
+// PopUnswappableZeroFork above is now live against VmObjectPaged; the snapshot below still
+// preserves it as upstream has it.
 // [PORT-BLOCKED] PopUnswappableZeroFork depends on the cut zero-fork queue ops and a
 // live VmCowPages refptr upgrade; cut for this stage. Preserved for re-diffing.
 /*

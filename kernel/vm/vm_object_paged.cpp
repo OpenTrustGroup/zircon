@@ -1033,7 +1033,7 @@ size_t VmObjectPaged::AllocatedPagesInRange(uint64_t offset, uint64_t len) const
     return count;
 }
 
-void VmObjectPaged::AddPageToPageQueuesLocked(vm_page_t* p, uint64_t offset) {
+void VmObjectPaged::AddPageToPageQueuesLocked(vm_page_t* p, uint64_t offset, bool zero_fork) {
     // Only real object pages participate in the page queues. CreateFromROData jams
     // wired kernel pages directly into a VMO; those keep VM_PAGE_STATE_WIRED and must
     // not be classified (SetQueueBacklinkLocked asserts the page is an object page).
@@ -1046,6 +1046,11 @@ void VmObjectPaged::AddPageToPageQueuesLocked(vm_page_t* p, uint64_t offset) {
     // themselves pager-backed and go into the unswappable queue.
     if (page_source_) {
         pmm_page_queues().SetPagerBacked(p, this, offset);
+    } else if (zero_fork) {
+        // The zero fork queue is a hint for the scanner and nothing else: the page is
+        // unswappable either way, and the scanner revalidates the contents under this
+        // VMO's lock before it dedups.
+        pmm_page_queues().SetUnswappableZeroFork(p, this, offset);
     } else {
         pmm_page_queues().SetUnswappable(p);
     }
@@ -1253,7 +1258,7 @@ zx_status_t VmObjectPaged::AddPage(vm_page_t* p, uint64_t offset) {
     return AddPageLocked(p, offset);
 }
 
-zx_status_t VmObjectPaged::AddPageLocked(vm_page_t* p, uint64_t offset) {
+zx_status_t VmObjectPaged::AddPageLocked(vm_page_t* p, uint64_t offset, bool zero_fork) {
     canary_.Assert();
     DEBUG_ASSERT(lock_.IsHeld());
 
@@ -1269,7 +1274,7 @@ zx_status_t VmObjectPaged::AddPageLocked(vm_page_t* p, uint64_t offset) {
         return err;
 
     // The page is now resident in the live page_list_; classify it into a page queue.
-    AddPageToPageQueuesLocked(p, offset);
+    AddPageToPageQueuesLocked(p, offset, zero_fork);
 
     // other mappings may have covered this offset into the vmo, so unmap those ranges
     RangeChangeUpdateLocked(offset, PAGE_SIZE);
@@ -1489,6 +1494,11 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
         DEBUG_ASSERT(p);
         if (is_source_preserving_page_content()) {
             p->flags |= VM_PAGE_PAGER_DIRTY;
+        } else if (!page_source_ && (pf_flags & VMM_PF_FLAG_SW_FAULT) == 0) {
+            // Like a fork of the zero page below, a page that replaces a marker on a hardware
+            // fault holds zeroes until the write lands, so it is a zero fork again, and the
+            // scanner may return it to a marker as often as it is left zero.
+            pmm_page_queues().MoveToUnswappableZeroFork(p, this, offset);
         }
 
         if (page_out)
@@ -1568,8 +1578,13 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
 
             memcpy(dst, src, PAGE_SIZE);
 
-            // add the new page and return it
-            status = AddPageLocked(p_clone, offset);
+            // add the new page and return it. A copy of the shared zero page is a zero
+            // fork: the clone holds a private page whose contents are identical to the
+            // marker it would otherwise have, so the scanner can collapse it again if
+            // the write never lands.
+            status = AddPageLocked(p_clone, offset,
+                                   p == vm_get_zero_page() &&
+                                       (pf_flags & VMM_PF_FLAG_SW_FAULT) == 0);
             DEBUG_ASSERT(status == ZX_OK);
 
             LTRACEF("copy-on-write faulted in page %p, pa %#" PRIxPTR " copied from %p, pa %#" PRIxPTR "\n",
@@ -1664,7 +1679,11 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
     }
 #endif
 
-    zx_status_t status = AddPageLocked(p, offset);
+    // The page the kernel just allocated and zeroed holds nothing the VMO did not
+    // already read as zero, so it is a zero fork until something writes to it. A
+    // software fault is an explicit request for a real page, so take it as a desire
+    // to keep one and leave those out of the dedup queue.
+    zx_status_t status = AddPageLocked(p, offset, (pf_flags & VMM_PF_FLAG_SW_FAULT) == 0);
     DEBUG_ASSERT(status == ZX_OK);
 
     // A page the kernel just materialized at or beyond supply_zero_offset_ holds content the
