@@ -71,6 +71,7 @@ public:
     zx_status_t HintRange(uint64_t offset, uint64_t len, EvictionHint hint) override;
 
     zx_status_t Pin(uint64_t offset, uint64_t len) override;
+    zx_status_t CommitRangePinned(uint64_t offset, uint64_t len) override;
     void Unpin(uint64_t offset, uint64_t len) override;
 
     zx_status_t Read(void* ptr, uint64_t offset, size_t len) override;
@@ -135,6 +136,15 @@ public:
     // page list and its page queue; the caller is responsible for freeing it.
     bool RemovePageForEviction(vm_page_t* page, uint64_t offset, EvictionHintAction hint_action);
 
+    uint32_t ScanForZeroPages(bool reclaim) override;
+
+    // Attempts to dedup |page|, expected to be resident at |offset|, back to a zero
+    // page marker. Returns true only if the page was from this VMO, still held nothing
+    // but zeroes and was replaced by a marker, in which case the page has already been
+    // freed. This is the single-page form the scanner drives from the unswappable zero
+    // fork queue; ScanForZeroPages is the whole-VMO form.
+    bool DedupZeroPage(vm_page_t* page, uint64_t offset);
+
     // maximum size of a VMO is one page less than the full 64bit range
     static const uint64_t MAX_SIZE = ROUNDDOWN(UINT64_MAX, PAGE_SIZE);
 
@@ -194,6 +204,10 @@ private:
     void AddPageToPageQueuesLocked(vm_page_t* p, uint64_t offset, bool zero_fork = false)
         TA_REQ(lock_);
 
+    // Whether zero pages in this VMO may be deduped at all. False for VMOs the scan
+    // cannot read efficiently or cannot safely unmap, independent of any one page.
+    bool CanDedupZeroPagesLocked() TA_REQ(lock_);
+
     // Moves resident pages in the range into the DontNeed page queue so they are
     // reclaimed ahead of other pager-backed pages. Best effort: only applies to
     // pages owned by the VMO with the page source, this one or, through a clone, its
@@ -236,7 +250,8 @@ private:
     // the zeroes the kernel supplies beyond supply_zero_offset_ with a real page once the pager
     // has taken responsibility for the range. With |do_range_update| false the caller drops any
     // stale translation of |offset| itself, so that a loop can do it once for its whole range.
-    zx_status_t AddZeroPageLocked(uint64_t offset, bool do_range_update = true) TA_REQ(lock_);
+    zx_status_t AddZeroPageLocked(uint64_t offset, bool do_range_update = true,
+                                  list_node* free_list = nullptr) TA_REQ(lock_);
 
     // Upstream's is_source_preserving_page_content(). A content-preserving source (the user
     // pager) owns the VMO's content, which is what makes the kernel-supplied zeroes beyond

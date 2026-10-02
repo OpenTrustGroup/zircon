@@ -13,11 +13,16 @@
 
 #include <fbl/array.h>
 #include <fbl/type_support.h>
+#include <lib/zx/bti.h>
+#include <lib/zx/pmt.h>
 #include <lib/zx/vmo.h>
+#include <zircon/syscalls/iommu.h>
 
 #include "test_helper.h"
 #include "test_thread.h"
 #include "userpager.h"
+
+__WEAK extern zx_handle_t get_root_resource(void);
 
 namespace pager_tests {
 
@@ -386,6 +391,44 @@ TEST(PagerLocal, OpsAfterDetachFail) {
   ASSERT_EQ(ZX_ERR_BAD_STATE,
             zx_pager_query_dirty_ranges(pager.pager().get(), vmo->vmo().get(), 0, len, &range,
                                         sizeof(range), &num_ranges, nullptr));
+}
+
+// Tests that a detach leaves a pinned page to whoever pinned it. The detach used to free every
+// page, pinned or not, so the unpin found no page there and hit an always-on ASSERT. Upstream
+// asserts that nothing is pinned instead, and in a release build keeps every page.
+TEST(PagerLocal, DetachKeepsPinnedPage) {
+  // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
+  if (!&get_root_resource) {
+    return;
+  }
+
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmo(2, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 2));
+  const uint64_t page_size = zx_system_get_page_size();
+  ASSERT_EQ(2 * page_size, CommittedBytes(vmo->vmo()));
+
+  zx::handle iommu;
+  zx::bti bti;
+  zx::pmt pmt;
+  zx_iommu_desc_dummy_t desc;
+  // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
+  ASSERT_OK(zx_iommu_create(get_root_resource(), ZX_IOMMU_TYPE_DUMMY, &desc, sizeof(desc),
+                            iommu.reset_and_get_address()));
+  ASSERT_OK(zx_bti_create(iommu.get(), 0, 0xdeadbeef, bti.reset_and_get_address()));
+  zx_paddr_t addr;
+  ASSERT_OK(bti.pin(ZX_BTI_PERM_READ, vmo->vmo(), 0, page_size, &addr, 1, &pmt));
+
+  ASSERT_TRUE(pager.DetachVmo(vmo));
+  ASSERT_TRUE(pager.WaitForPageComplete(vmo->GetKey(), ZX_TIME_INFINITE));
+
+  // Only the page that was not pinned is gone.
+  ASSERT_EQ(page_size, CommittedBytes(vmo->vmo()));
+
+  ASSERT_OK(pmt.unpin());
 }
 
 }  // namespace pager_tests

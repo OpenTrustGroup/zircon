@@ -983,6 +983,86 @@ static bool vmo_lookup_missing_page_index_test() {
     END_TEST;
 }
 
+// Tests that a VMO's zero pages are both found and deduped back to markers, and
+// that the cases the dedup has to refuse are refused.
+static bool vmo_zero_scan_test() {
+    BEGIN_TEST;
+
+    static const size_t alloc_size = PAGE_SIZE * 4;
+    static const size_t alloc_pages = alloc_size / PAGE_SIZE;
+
+    fbl::RefPtr<VmObject> vmo;
+    zx_status_t status = VmObjectPaged::Create(PMM_ALLOC_FLAG_ANY, alloc_size, &vmo);
+    ASSERT_EQ(ZX_OK, status, "vmobject creation\n");
+    ASSERT_TRUE(vmo, "vmobject creation\n");
+
+    // An uncommitted VMO has no pages at all, zero or otherwise.
+    EXPECT_EQ(0u, vmo->ScanForZeroPages(false), "scan of uncommitted vmo\n");
+
+    uint64_t committed;
+    status = vmo->CommitRange(0, alloc_size, &committed);
+    ASSERT_EQ(ZX_OK, status, "committing vm object\n");
+    ASSERT_EQ(alloc_size, committed, "committing vm object\n");
+
+    // Freshly committed pages are zeroed, so every one of them is a candidate.
+    EXPECT_EQ(alloc_pages, vmo->ScanForZeroPages(false), "scan of committed vmo\n");
+
+    // A page with content in it is not.
+    uint8_t data = 0xa5;
+    status = vmo->Write(&data, 0, sizeof(data));
+    ASSERT_EQ(ZX_OK, status, "writing to vm object\n");
+    EXPECT_EQ(alloc_pages - 1, vmo->ScanForZeroPages(false), "scan with a non-zero page\n");
+
+    // Writing the content back to zero makes it a candidate again: the scan reads
+    // the page, it does not track whether it was ever written to.
+    data = 0;
+    status = vmo->Write(&data, 0, sizeof(data));
+    ASSERT_EQ(ZX_OK, status, "zeroing vm object\n");
+    EXPECT_EQ(alloc_pages, vmo->ScanForZeroPages(false), "scan after rezeroing\n");
+
+    // A pinned page cannot be moved out from under whoever pinned it.
+    status = vmo->Pin(PAGE_SIZE, PAGE_SIZE);
+    ASSERT_EQ(ZX_OK, status, "pinning a page\n");
+    EXPECT_EQ(alloc_pages - 1, vmo->ScanForZeroPages(false), "scan with a pinned page\n");
+    vmo->Unpin(PAGE_SIZE, PAGE_SIZE);
+    EXPECT_EQ(alloc_pages, vmo->ScanForZeroPages(false), "scan after unpinning\n");
+
+    // A VMO the kernel has mapped is refused whole, since those mappings cannot be
+    // safely unmapped and its pages are in use by the kernel regardless.
+    void* ptr;
+    VmAspace* ka = VmAspace::kernel_aspace();
+    ASSERT_EQ(ZX_OK,
+              ka->MapObjectInternal(vmo, "test", 0, alloc_size, &ptr, 0, 0, kArchRwFlags),
+              "mapping vm object\n");
+    EXPECT_EQ(0u, vmo->ScanForZeroPages(false), "scan of a kernel mapped vmo\n");
+    EXPECT_EQ(ZX_OK, ka->FreeRegion((vaddr_t)ptr), "unmapping vm object\n");
+    EXPECT_EQ(alloc_pages, vmo->ScanForZeroPages(false), "scan after unmapping\n");
+
+    // Reclaiming replaces each page with a marker, so the pages are given back but
+    // the VMO still reads as the zeroes it held.
+    EXPECT_EQ(alloc_pages, vmo->ScanForZeroPages(true), "reclaiming scan\n");
+    EXPECT_EQ(0u, vmo->AllocatedPages(), "pages freed by the reclaiming scan\n");
+    EXPECT_EQ(0u, vmo->ScanForZeroPages(false), "rescan after reclaiming\n");
+
+    for (size_t i = 0; i < alloc_pages; i++) {
+        uint8_t readback = 0xff;
+        status = vmo->Read(&readback, i * PAGE_SIZE, sizeof(readback));
+        EXPECT_EQ(ZX_OK, status, "reading back a deduped vm object\n");
+        EXPECT_EQ(0u, readback, "deduped page reads back as zero\n");
+    }
+
+    // A marker holds no page, so committing the range has to allocate a page for each
+    // one again, and the range can then be pinned, as a BTI pin does.
+    status = vmo->CommitRangePinned(0, alloc_size);
+    EXPECT_EQ(ZX_OK, status, "commit and pin over markers\n");
+    EXPECT_EQ(alloc_pages, vmo->AllocatedPages(), "markers committed again\n");
+    if (status == ZX_OK) {
+        vmo->Unpin(0, alloc_size);
+    }
+
+    END_TEST;
+}
+
 // TODO(ZX-1431): The ARM code's error codes are always ZX_ERR_INTERNAL, so
 // special case that.
 #if ARCH_ARM64
@@ -1095,6 +1175,7 @@ VM_UNITTEST(vmo_read_write_smoke_test)
 VM_UNITTEST(vmo_cache_test)
 VM_UNITTEST(vmo_lookup_test)
 VM_UNITTEST(vmo_lookup_missing_page_index_test)
+VM_UNITTEST(vmo_zero_scan_test)
 VM_UNITTEST(arch_noncontiguous_map)
 // Uncomment for debugging
 // VM_UNITTEST(dump_all_aspaces)  // Run last

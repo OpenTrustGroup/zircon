@@ -42,6 +42,8 @@ void PageQueues::SetUnswappableZeroFork(vm_page_t* page, VmObjectPaged* object,
 void PageQueues::MoveToUnswappableZeroFork(vm_page_t* page, VmObjectPaged* object,
                                            uint64_t page_offset) {}
 
+void PageQueues::Remove(vm_page_t* page) {}
+
 void PageQueues::MoveToPagerBackedDontNeed(vm_page_t* page) {}
 
 void PageQueues::MarkAccessed(vm_page_t* page) {}

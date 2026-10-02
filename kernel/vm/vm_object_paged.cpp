@@ -563,12 +563,24 @@ zx_status_t VmObjectPaged::DirtyPages(uint64_t offset, uint64_t len) {
     return ZX_OK;
 }
 
-zx_status_t VmObjectPaged::AddZeroPageLocked(uint64_t offset, bool do_range_update) {
+zx_status_t VmObjectPaged::AddZeroPageLocked(uint64_t offset, bool do_range_update,
+                                             list_node* free_list) {
     DEBUG_ASSERT(lock_.IsHeld());
     DEBUG_ASSERT(!page_list_.GetPage(offset));
 
+    // Take the page from |free_list| when the caller has allocated ahead, as a commit does,
+    // so that a marker costs one page rather than the preallocated one plus another.
     paddr_t pa;
-    vm_page_t* p = pmm_alloc_page(pmm_alloc_flags_, &pa);
+    vm_page_t* p = nullptr;
+    if (free_list) {
+        p = list_remove_head_type(free_list, vm_page_t, queue_node);
+        if (p) {
+            pa = p->paddr();
+        }
+    }
+    if (!p) {
+        p = pmm_alloc_page(pmm_alloc_flags_, &pa);
+    }
     if (!p) {
         return ZX_ERR_NO_MEMORY;
     }
@@ -876,7 +888,28 @@ void VmObjectPaged::DetachSource() {
         if (size_ > 0) {
             // Decommit pager-backed pages and tear down stale mappings.
             RangeChangeUpdateLocked(0, size_);
-            page_list_.FreeAllPages();
+            if (!AnyPagesPinnedLocked(0, size_)) {
+                page_list_.FreeAllPages();
+            } else {
+                // A pinned page belongs to whoever pinned it, a BTI or a CommitRangePinned
+                // waiting on this pager, until it is unpinned. Freeing it would hand memory a
+                // device may still use back to the pmm, and the unpin would then find no page
+                // and assert. Free everything else and leave the pinned pages; the unpin keeps
+                // them, and the VMO's destructor frees them.
+                list_node freed;
+                list_initialize(&freed);
+                page_list_.ForEveryPage([&freed](VmPageOrMarker* p, uint64_t off) {
+                    if (p->IsMarker()) {
+                        p->ReleaseMarker();
+                    } else if (p->IsPage() && p->Page()->object.pin_count == 0) {
+                        vm_page_t* page = p->ReleasePage();
+                        pmm_page_queues().RemoveIfQueued(page);
+                        list_add_tail(&freed, &page->queue_node);
+                    }
+                    return ZX_ERR_NEXT;
+                });
+                pmm_free(&freed);
+            }
         }
     }
 }
@@ -1046,10 +1079,12 @@ void VmObjectPaged::AddPageToPageQueuesLocked(vm_page_t* p, uint64_t offset, boo
     // themselves pager-backed and go into the unswappable queue.
     if (page_source_) {
         pmm_page_queues().SetPagerBacked(p, this, offset);
-    } else if (zero_fork) {
+    } else if (zero_fork && !is_contiguous_ && !is_pager_backed()) {
         // The zero fork queue is a hint for the scanner and nothing else: the page is
         // unswappable either way, and the scanner revalidates the contents under this
-        // VMO's lock before it dedups.
+        // VMO's lock before it dedups. A VMO the scanner refuses for good, contiguous or
+        // pager-backed, keeps its pages out of the queue, as upstream does; whether a VMO
+        // is mapped into the kernel can change, so that is left to the scanner's check.
         pmm_page_queues().SetUnswappableZeroFork(p, this, offset);
     } else {
         pmm_page_queues().SetUnswappable(p);
@@ -1250,6 +1285,129 @@ bool VmObjectPaged::RemovePageForEviction(vm_page_t* page, uint64_t offset,
 
     // |page| is now owned by the caller.
     return true;
+}
+
+// Returns whether |p| holds nothing but zeroes.
+static bool IsZeroPage(vm_page_t* p) {
+    uint64_t* base = reinterpret_cast<uint64_t*>(paddr_to_physmap(p->paddr()));
+    for (size_t i = 0; i < PAGE_SIZE / sizeof(uint64_t); i++) {
+        if (base[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VmObjectPaged::CanDedupZeroPagesLocked() {
+    canary_.Assert();
+    DEBUG_ASSERT(lock_.IsHeld());
+
+    // Skip uncached VMOs as we cannot efficiently scan them.
+    if ((cache_policy_ & ZX_CACHE_POLICY_MASK) != ZX_CACHE_POLICY_CACHED) {
+        return false;
+    }
+
+    // A contiguous VMO's pages have to stay at the physical addresses they were
+    // allocated at, so replacing one with a marker is not an option however zero it is.
+    if (is_contiguous_) {
+        return false;
+    }
+
+    // In a pager-backed VMO a marker means content the pager supplied as zeroes and holds
+    // clean, so a page there may only become one through the pager. Upstream likewise
+    // leaves VMOs whose source preserves content alone.
+    if (is_pager_backed()) {
+        return false;
+    }
+
+    // Skip any VMOs that have non user mappings as we cannot safely unmap them, and it
+    // indicates this VMO is actually in use by the kernel and we probably would not want
+    // to perform zero page de-duplication on it even if we could.
+    for (auto& m : mapping_list_) {
+        if (!m.aspace()->is_user()) {
+            return false;
+        }
+    }
+
+    // Okay to dedup from this VMO.
+    return true;
+}
+
+bool VmObjectPaged::DedupZeroPage(vm_page_t* page, uint64_t offset) {
+    canary_.Assert();
+
+    AutoLock a(&lock_);
+
+    if (!CanDedupZeroPagesLocked()) {
+        return false;
+    }
+
+    // The queue backlink is a hint taken without this lock, so the page may since have
+    // left the VMO, moved offset, or been pinned.
+    VmPageOrMarker* slot = page_list_.Lookup(offset);
+    if (!slot || !slot->IsPage() || slot->Page() != page || page->object.pin_count > 0) {
+        return false;
+    }
+
+    // Upstream drops write permission, re-reads the page and only then unmaps it, so a
+    // page that turns out not to be zero keeps its read mappings. 2018's
+    // RangeChangeUpdateLocked has no RemoveWrite form -- it always unmaps -- so take a
+    // cheap racy look first and only unmap a page that still looks like a candidate.
+    // After the unmap no mapping can reach the page and every other path into the VMO
+    // needs this lock, so the second check is the authoritative one.
+    if (!IsZeroPage(page)) {
+        return false;
+    }
+
+    RangeChangeUpdateLocked(offset, PAGE_SIZE);
+
+    if (!IsZeroPage(page)) {
+        return false;
+    }
+
+    // Replace the page with a marker, which reads back as the zeroes it held.
+    vm_page_t* released_page = slot->ReleasePage();
+    pmm_page_queues().Remove(released_page);
+    DEBUG_ASSERT(!list_in_list(&released_page->queue_node));
+    pmm_free_page(released_page);
+    *slot = VmPageOrMarker::Marker();
+
+    return true;
+}
+
+uint32_t VmObjectPaged::ScanForZeroPages(bool reclaim) {
+    canary_.Assert();
+
+    AutoLock a(&lock_);
+
+    if (!CanDedupZeroPagesLocked()) {
+        return 0;
+    }
+
+    // Unmap the whole VMO up front rather than per page. Counting without reclaiming
+    // still needs it: a page can only be called zero once nothing can be writing to it.
+    RangeChangeUpdateLocked(0, size_);
+
+    uint32_t count = 0;
+    page_list_.ForEveryPage([&count, reclaim](VmPageOrMarker* p, uint64_t off) {
+        // Pinned pages cannot be reclaimed, so do not consider them, and neither can pages
+        // the VMO does not own as ordinary object pages, such as the wired pages of
+        // CreateFromROData.
+        if (p->IsPage() && p->Page()->state == VM_PAGE_STATE_OBJECT &&
+            p->Page()->object.pin_count == 0 && IsZeroPage(p->Page())) {
+            count++;
+            if (reclaim) {
+                vm_page_t* page = p->ReleasePage();
+                pmm_page_queues().RemoveIfQueued(page);
+                DEBUG_ASSERT(!list_in_list(&page->queue_node));
+                pmm_free_page(page);
+                *p = VmPageOrMarker::Marker();
+            }
+        }
+        return ZX_ERR_NEXT;
+    });
+
+    return count;
 }
 
 zx_status_t VmObjectPaged::AddPage(vm_page_t* p, uint64_t offset) {
@@ -1486,7 +1644,10 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
             // never does, so fall through and replace the marker now.
         }
 
-        zx_status_t status = AddZeroPageLocked(offset);
+        // The only caller that allocates ahead is the commit of a VMO without a pager, and it
+        // drops the translations of its whole range before filling it, so there is nothing to
+        // update here. Another caller passing a free list must do the same.
+        zx_status_t status = AddZeroPageLocked(offset, free_list == nullptr, free_list);
         if (status != ZX_OK) {
             return status;
         }
@@ -1494,7 +1655,8 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
         DEBUG_ASSERT(p);
         if (is_source_preserving_page_content()) {
             p->flags |= VM_PAGE_PAGER_DIRTY;
-        } else if (!page_source_ && (pf_flags & VMM_PF_FLAG_SW_FAULT) == 0) {
+        } else if (!page_source_ && (pf_flags & VMM_PF_FLAG_SW_FAULT) == 0 &&
+                   !is_contiguous_ && !is_pager_backed()) {
             // Like a fork of the zero page below, a page that replaces a marker on a hardware
             // fault holds zeroes until the write lands, so it is a zero fork again, and the
             // scanner may return it to a marker as often as it is left zero.
@@ -1581,7 +1743,9 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
             // add the new page and return it. A copy of the shared zero page is a zero
             // fork: the clone holds a private page whose contents are identical to the
             // marker it would otherwise have, so the scanner can collapse it again if
-            // the write never lands.
+            // the write never lands. Only a pager-backed parent hands out the zero page,
+            // though, and a pager-backed VMO's pages stay out of the zero fork queue, so
+            // AddPageToPageQueuesLocked ignores this today.
             status = AddPageLocked(p_clone, offset,
                                    p == vm_get_zero_page() &&
                                        (pf_flags & VMM_PF_FLAG_SW_FAULT) == 0);
@@ -1759,6 +1923,10 @@ zx_status_t VmObjectPaged::CommitRange(uint64_t offset, uint64_t len, uint64_t* 
             page_list_.ForEveryPageInRange(
                 [&count, &expected_next_off](const auto p, uint64_t off) {
                     count += (off - expected_next_off) / PAGE_SIZE;
+                    // A marker reads as zeroes but holds no page, so it still needs one.
+                    if (!p->IsPage()) {
+                        count++;
+                    }
                     expected_next_off = off + PAGE_SIZE;
                     return ZX_ERR_NEXT;
                 },
@@ -1779,6 +1947,7 @@ zx_status_t VmObjectPaged::CommitRange(uint64_t offset, uint64_t len, uint64_t* 
                 return ZX_ERR_NO_MEMORY;
             }
 
+            // GetPageLocked relies on this when it fills a marker from page_list.
             RangeChangeUpdateLocked(o, end - o);
 
             // ZX_ERR_NEXT only appends to the batch; nothing is sent until the
@@ -1926,8 +2095,12 @@ zx_status_t VmObjectPaged::DecommitRange(uint64_t offset, uint64_t len, uint64_t
     // iterate through the pages, freeing them
     // TODO: use page_list iterator, move pages to list, free at once
     while (start < end) {
+        // A marker reads as zeroes like a decommitted page but holds no memory, so freeing
+        // one decommits nothing.
+        auto slot = page_list_.Lookup(start);
+        const bool is_page = slot && slot->IsPage();
         auto status = page_list_.FreePage(start);
-        if (status == ZX_OK && decommitted) {
+        if (status == ZX_OK && is_page && decommitted) {
             *decommitted += PAGE_SIZE;
         }
         start += PAGE_SIZE;
@@ -1941,6 +2114,65 @@ zx_status_t VmObjectPaged::Pin(uint64_t offset, uint64_t len) {
 
     AutoLock a(&lock_);
     return PinLocked(offset, len);
+}
+
+// Adapted from upstream's CommitRangePinned, which commits and pins each committed chunk under
+// the same hold of the VMO lock, so that nothing can take a page between its commit and its pin
+// and every wait for a pager leaves the pinned prefix behind. Here the range is first committed
+// as CommitRange does, batching pager requests, and then each page is committed again if
+// something has taken it since -- the scanner returning a zero page to a marker, or the evictor
+// reclaiming a pager page -- and pinned under the same hold of the lock. The pinned prefix only
+// grows, so the loop ends even under eviction pressure.
+zx_status_t VmObjectPaged::CommitRangePinned(uint64_t offset, uint64_t len) {
+    canary_.Assert();
+
+    if (!IS_PAGE_ALIGNED(offset) || !IS_PAGE_ALIGNED(len)) {
+        return ZX_ERR_INVALID_ARGS;
+    }
+    uint64_t end;
+    if (add_overflow(offset, len, &end)) {
+        return ZX_ERR_OUT_OF_RANGE;
+    }
+
+    zx_status_t status = CommitRange(offset, len, nullptr);
+    if (status != ZX_OK) {
+        return status;
+    }
+
+    LazyPageRequest page_request;
+    uint64_t pinned_end = offset;
+    lock_.Acquire();
+    while (pinned_end < end) {
+        if (end > size_) {
+            status = ZX_ERR_OUT_OF_RANGE;
+            break;
+        }
+        status = GetPageLocked(pinned_end, VMM_PF_FLAG_SW_FAULT | VMM_PF_FLAG_WRITE,
+                               DirtyTrackingAction::None, nullptr, &page_request, nullptr,
+                               nullptr);
+        if (status == ZX_ERR_SHOULD_WAIT) {
+            lock_.Release();
+            status = page_request->Wait();
+            lock_.Acquire();
+            if (status != ZX_OK) {
+                break;
+            }
+            continue;
+        }
+        if (status != ZX_OK) {
+            break;
+        }
+        status = PinLocked(pinned_end, PAGE_SIZE);
+        if (status != ZX_OK) {
+            break;
+        }
+        pinned_end += PAGE_SIZE;
+    }
+    if (status != ZX_OK && pinned_end > offset) {
+        UnpinLocked(offset, pinned_end - offset);
+    }
+    lock_.Release();
+    return status;
 }
 
 zx_status_t VmObjectPaged::PinLocked(uint64_t offset, uint64_t len) {

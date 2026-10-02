@@ -97,6 +97,12 @@ public:
         return ZX_ERR_NOT_SUPPORTED;
     }
 
+    // Commits the given range of the vmo and pins it, so that no page can be taken
+    // between the commit and the pin.
+    virtual zx_status_t CommitRangePinned(uint64_t offset, uint64_t len) {
+        return ZX_ERR_NOT_SUPPORTED;
+    }
+
     // Unpin the given range of the vmo.  This asserts if it tries to unpin a
     // page that is already not pinned (do not expose this function to
     // usermode).
@@ -270,6 +276,13 @@ public:
                                       vm_page_t** page, paddr_t* pa) TA_REQ(lock_) {
         return ZX_ERR_NOT_SUPPORTED;
     }
+
+    // Scans for pages that could validly be de-duped back to a zero page marker. If
+    // |reclaim| is true the pages will actually be de-duped. In either case the number
+    // of found pages is returned. It is expected that this would hold the VMO's lock
+    // for an extended period of time and should only be called when it is suitable to
+    // block all VMO operations for an extended period of time.
+    virtual uint32_t ScanForZeroPages(bool reclaim) { return 0; }
 
     fbl::Mutex* lock() TA_RET_CAP(lock_) { return &lock_; }
     fbl::Mutex& lock_ref() TA_RET_CAP(lock_) { return lock_; }
