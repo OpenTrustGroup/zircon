@@ -18,6 +18,11 @@
 #include <vm/vm_object_paged.h>
 #include <vm/vm_object_physical.h>
 #include <zircon/types.h>
+#if WITH_USER_PAGER
+#include <vm/page_queues.h>
+#include <vm/pmm.h>
+#include <vm/scanner.h>
+#endif
 
 static const uint kArchRwFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
 
@@ -1063,6 +1068,65 @@ static bool vmo_zero_scan_test() {
     END_TEST;
 }
 
+#if WITH_USER_PAGER
+// Tests the other half of the dedup: that a page the kernel faults in to satisfy
+// a write is left in the unswappable zero fork queue, and that the queue-driven
+// scan the scanner thread runs finds it there and hands it to the dedup.
+static bool vmo_zero_fork_queue_test() {
+    BEGIN_TEST;
+
+    // Hold the scanner off for the duration. It drains the same queue once a
+    // second, so without this it could dedup the page before the checks below
+    // look for it.
+    AutoVmScannerDisable scanner_disable;
+
+    fbl::RefPtr<VmObject> vmo;
+    zx_status_t status = VmObjectPaged::Create(PMM_ALLOC_FLAG_ANY, PAGE_SIZE, &vmo);
+    ASSERT_EQ(ZX_OK, status, "vmobject creation\n");
+    ASSERT_TRUE(vmo, "vmobject creation\n");
+
+    // Map without committing, then store a zero through the mapping. A read
+    // fault is answered with the shared zero page and commits nothing, so it
+    // takes a write fault to get a page, and that is the path that classifies
+    // one as a zero fork; an explicit commit does not. The page is zeroed on
+    // allocation, so storing a zero leaves it a genuine dedup candidate.
+    void* ptr;
+    VmAspace* ka = VmAspace::kernel_aspace();
+    ASSERT_EQ(ZX_OK, ka->MapObjectInternal(vmo, "test", 0, PAGE_SIZE, &ptr, 0, 0, kArchRwFlags),
+              "mapping vm object\n");
+    EXPECT_EQ(0u, vmo->AllocatedPages(), "mapping commits nothing\n");
+    static_cast<volatile uint8_t*>(ptr)[0] = 0;
+    EXPECT_EQ(1u, vmo->AllocatedPages(), "page faulted in\n");
+
+    paddr_t pa = 0;
+    auto lookup_fn = [](void* context, size_t offset, size_t index, paddr_t pa) {
+        *static_cast<paddr_t*>(context) = pa;
+        return ZX_OK;
+    };
+    ASSERT_EQ(ZX_OK, vmo->Lookup(0, PAGE_SIZE, 0, lookup_fn, &pa), "looking up the page\n");
+    vm_page_t* page = paddr_to_vm_page(pa);
+    ASSERT_TRUE(page, "page for the faulted address\n");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsUnswappableZeroFork(page),
+                "faulted page is queued as a zero fork\n");
+
+    // The dedup refuses a VMO the kernel has mapped, so drop the mapping first.
+    EXPECT_EQ(ZX_OK, ka->FreeRegion((vaddr_t)ptr), "unmapping vm object\n");
+
+    // Drain the queue rather than scanning a fixed number of candidates: it is
+    // popped from the oldest end, and this page is the newest in it. Whatever
+    // else the rest of the system has queued gets deduped too, which is what the
+    // scanner thread does every second anyway.
+    scanner_do_zero_scan(UINT64_MAX);
+    EXPECT_EQ(0u, vmo->AllocatedPages(), "page deduped back to a marker\n");
+
+    uint8_t readback = 0xff;
+    EXPECT_EQ(ZX_OK, vmo->Read(&readback, 0, sizeof(readback)), "reading the deduped vm object\n");
+    EXPECT_EQ(0u, readback, "deduped page reads back as zero\n");
+
+    END_TEST;
+}
+#endif  // WITH_USER_PAGER
+
 // TODO(ZX-1431): The ARM code's error codes are always ZX_ERR_INTERNAL, so
 // special case that.
 #if ARCH_ARM64
@@ -1176,6 +1240,9 @@ VM_UNITTEST(vmo_cache_test)
 VM_UNITTEST(vmo_lookup_test)
 VM_UNITTEST(vmo_lookup_missing_page_index_test)
 VM_UNITTEST(vmo_zero_scan_test)
+#if WITH_USER_PAGER
+VM_UNITTEST(vmo_zero_fork_queue_test)
+#endif
 VM_UNITTEST(arch_noncontiguous_map)
 // Uncomment for debugging
 // VM_UNITTEST(dump_all_aspaces)  // Run last
