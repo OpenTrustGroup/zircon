@@ -29,6 +29,12 @@ void scanner_pop_disable_count();
 // debugging and other code to use.
 uint64_t scanner_do_zero_scan(uint64_t limit);
 
+// [PORT-BLOCKED] Everything below reclaims, or reports on, accessed bit
+// information. The 2018 VmAspace has no HarvestAllUserAccessedBits and no
+// non-terminal free action, so there is no accessed scan to drive page table
+// reclamation, to wait for, or to synchronize the active/inactive counts
+// against. TODO(OT-241): restore these with accessed bit harvesting.
+/*
 // Sets the scanner to reclaim page tables when harvesting accessed bits in the future, unless
 // page table reclamation was explicitly disabled on the command line. Repeatedly enabling does not
 // stack.
@@ -45,6 +51,7 @@ void scanner_wait_for_accessed_scan(zx_time_t update_time, bool clear_bits);
 // This is guaranteed to return live ActiveInactiveCounts from the page queue blocking until any
 // current accessed scan completes.
 PageQueues::ActiveInactiveCounts scanner_synchronized_active_inactive_counts();
+*/
 
 // AutoVmScannerDisable is an RAII helper for disabling scanning using the
 // scanner_push_disable_count()/scanner_pop_disable_count(). Disabling the scanner is useful in test
