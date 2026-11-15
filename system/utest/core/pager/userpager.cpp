@@ -4,14 +4,19 @@
 
 #include "userpager.h"
 
-#include <fbl/auto_call.h>
+#include <lib/fit/defer.h>
 #include <lib/zx/vmar.h>
 #include <string.h>
 #include <zircon/process.h>
 #include <zircon/status.h>
+#include <zircon/syscalls-next.h>
 #include <zircon/syscalls.h>
 #include <zircon/syscalls/port.h>
-#include <stdio.h>
+
+#include <atomic>
+#include <cstdio>
+#include <memory>
+
 #include <fbl/algorithm.h>
 #include <fbl/array.h>
 
@@ -27,12 +32,8 @@ bool Vmo::CheckVmar(uint64_t offset, uint64_t len, const void* expected) {
     uint64_t actual_val = base_[i];
     // Make sure we deterministically read from the vmar before reading the
     // expected value, in case things get remapped.
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    // Expected buffers are relative to the checked range.
-    uint64_t expected_val =
-        expected ? static_cast<const uint64_t*>(expected)[i - (offset / sizeof(uint64_t))]
-                 : base_val_ + i;
-
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    uint64_t expected_val = expected ? static_cast<const uint64_t*>(expected)[i] : base_val_ + i;
     if (actual_val != expected_val) {
       return false;
     }
@@ -48,13 +49,13 @@ bool Vmo::CheckVmo(uint64_t offset, uint64_t len, const void* expected) {
   zx_vaddr_t buf = 0;
 
   zx_status_t status;
-  if ((status = zx::vmo::create(len, 0, &tmp_vmo)) != ZX_OK) {
+  if ((status = zx::vmo::create(len, ZX_VMO_RESIZABLE, &tmp_vmo)) != ZX_OK) {
     fprintf(stderr, "vmo create failed with %s\n", zx_status_get_string(status));
     return false;
   }
 
-  if ((status = zx_vmar_map(zx_vmar_root_self(), 0, tmp_vmo.get(), 0, len,
-                            ZX_VM_FLAG_PERM_READ | ZX_VM_FLAG_PERM_WRITE, &buf)) != ZX_OK) {
+  if ((status = zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, tmp_vmo, 0, len,
+                                           &buf)) != ZX_OK) {
     fprintf(stderr, "vmar map failed with %s\n", zx_status_get_string(status));
     return false;
   }
@@ -87,15 +88,14 @@ bool Vmo::Resize(uint64_t new_page_count) {
   // If we're growing the VMO, tear down the old mapping and create a new one to be able to access
   // the new range.
   if (new_size > size_) {
-    if (size_ > 0 && (status = zx_vmar_unmap(zx_vmar_root_self(), base_addr_, size_)) != ZX_OK) {
+    if (size_ > 0 && (status = zx::vmar::root_self()->unmap(base_addr_, size_)) != ZX_OK) {
       fprintf(stderr, "vmar unmap failed with %s\n", zx_status_get_string(status));
       return false;
     }
 
-    zx_vaddr_t addr = 0;
-    if (new_size > 0 && (status = zx_vmar_map(zx_vmar_root_self(), 0,
-                                             vmo_.get(), 0, new_size,
-                                             ZX_VM_FLAG_PERM_READ | ZX_VM_FLAG_PERM_WRITE, &addr)) != ZX_OK) {
+    zx_vaddr_t addr;
+    if (new_size > 0 && (status = zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0,
+                                                             vmo_, 0, new_size, &addr)) != ZX_OK) {
       fprintf(stderr, "vmar map failed with %s\n", zx_status_get_string(status));
       return false;
     }
@@ -112,11 +112,6 @@ bool Vmo::OpRange(uint32_t op, uint64_t offset, uint64_t len) {
                        nullptr, 0) == ZX_OK;
 }
 
-// Define Commit separately for 2018 unittest helpers.
-bool Vmo::Commit(uint64_t offset, uint64_t len) {
-  return OpRange(ZX_VMO_OP_COMMIT, offset, len);
-}
-
 void Vmo::GenerateBufferContents(void* dest_buffer, uint64_t len, uint64_t paged_vmo_offset) {
   len *= zx_system_get_page_size();
   paged_vmo_offset *= zx_system_get_page_size();
@@ -126,32 +121,27 @@ void Vmo::GenerateBufferContents(void* dest_buffer, uint64_t len, uint64_t paged
   }
 }
 
-// Clone returns a raw Vmo pointer owned by UserPager.
-Vmo* Vmo::Clone() { return Clone(0, size_); }
+std::unique_ptr<Vmo> Vmo::Clone() { return Clone(0, size_); }
 
-// Clone returns a raw Vmo pointer owned by UserPager.
-Vmo* Vmo::Clone(uint64_t offset, uint64_t size) {
+std::unique_ptr<Vmo> Vmo::Clone(uint64_t offset, uint64_t size) {
   zx::vmo clone;
   zx_status_t status;
-  // 2018 uses clone() instead of create_child().
-  if ((status = vmo_.clone(ZX_VMO_CLONE_COPY_ON_WRITE,
+  if ((status = vmo_.create_child(ZX_VMO_CHILD_SNAPSHOT_AT_LEAST_ON_WRITE | ZX_VMO_CHILD_RESIZABLE,
                                   offset, size, &clone)) != ZX_OK) {
-    fprintf(stderr, "vmo clone failed with %s\n", zx_status_get_string(status));
+    fprintf(stderr, "vmo create_child failed with %s\n", zx_status_get_string(status));
     return nullptr;
   }
 
   zx_vaddr_t addr;
-  if ((status = zx_vmar_map(zx_vmar_root_self(), 0, clone.get(), 0, size,
-                            ZX_VM_FLAG_PERM_READ | ZX_VM_FLAG_PERM_WRITE, &addr)) != ZX_OK) {
+  if ((status = zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, clone, 0, size,
+                                           &addr)) != ZX_OK) {
     fprintf(stderr, "vmar map failed with %s\n", zx_status_get_string(status));
     return nullptr;
   }
 
-  // Return the raw Vmo pointer owned by UserPager.
-  return new Vmo(fbl::move(clone), size, reinterpret_cast<uint64_t*>(addr),
-                 addr, base_val_ + (offset / sizeof(uint64_t)));
+  return std::unique_ptr<Vmo>(new Vmo(std::move(clone), size, reinterpret_cast<uint64_t*>(addr),
+                                      addr, base_val_ + (offset / sizeof(uint64_t))));
 }
-
 
 UserPager::UserPager()
     : pager_thread_([this]() -> bool {
@@ -167,11 +157,7 @@ UserPager::~UserPager() {
   }
   while (!vmos_.is_empty()) {
     auto vmo = vmos_.pop_front();
-    zx_vmar_unmap(zx_vmar_root_self(), vmo->base_addr_, vmo->size_);
-    delete vmo;
-  }
-  while (!requests_.is_empty()) {
-    delete requests_.pop_front();
+    zx::vmar::root_self()->unmap(vmo->base_addr_, vmo->size_);
   }
 }
 
@@ -207,26 +193,26 @@ bool UserPager::CreateVmoWithOptions(uint64_t size, uint32_t options, Vmo** vmo_
   }
 
   zx_vaddr_t addr;
-  if ((status = zx_vmar_map(zx_vmar_root_self(), 0, vmo.get(), 0, size,
-                            ZX_VM_FLAG_PERM_READ | ZX_VM_FLAG_PERM_WRITE, &addr)) != ZX_OK) {
+  if ((status = zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, vmo, 0, size,
+                                           &addr)) != ZX_OK) {
     fprintf(stderr, "vmar map failed with %s\n", zx_status_get_string(status));
     return false;
   }
 
-  // Store VMOs as raw intrusive-list nodes owned by UserPager.
-  auto paged_vmo = new Vmo(fbl::move(vmo), size, reinterpret_cast<uint64_t*>(addr), addr, next_base_);
+  auto paged_vmo = std::unique_ptr<Vmo>(
+      new Vmo(std::move(vmo), size, reinterpret_cast<uint64_t*>(addr), addr, next_base_));
 
   next_base_ += (size / sizeof(uint64_t));
 
-  *vmo_out = paged_vmo;
-  vmos_.push_back(paged_vmo);
+  *vmo_out = paged_vmo.get();
+  vmos_.push_back(std::move(paged_vmo));
 
   return true;
 }
 
 bool UserPager::UnmapVmo(Vmo* vmo) {
   zx_status_t status;
-  if ((status = zx_vmar_unmap(zx_vmar_root_self(), vmo->base_addr_, vmo->size_)) != ZX_OK) {
+  if ((status = zx::vmar::root_self()->unmap(vmo->base_addr_, vmo->size_)) != ZX_OK) {
     fprintf(stderr, "vmar unmap failed with %s\n", zx_status_get_string(status));
     return false;
   }
@@ -247,27 +233,27 @@ bool UserPager::ReplaceVmo(Vmo* vmo, zx::vmo* old_vmo) {
   }
 
   zx_info_vmar_t info;
-  if ((status = zx_object_get_info(zx_vmar_root_self(), ZX_INFO_VMAR, &info, sizeof(info), nullptr, nullptr)) !=
+  uint64_t a1, a2;
+  if ((status = zx::vmar::root_self()->get_info(ZX_INFO_VMAR, &info, sizeof(info), &a1, &a2)) !=
       ZX_OK) {
     fprintf(stderr, "vmar get_info failed with %s\n", zx_status_get_string(status));
     return false;
   }
 
   zx_vaddr_t addr;
-  if ((status = zx_vmar_map(zx_vmar_root_self(), vmo->base_addr_ - info.base,
-           new_vmo.get(), 0, vmo->size_,
-           ZX_VM_FLAG_PERM_READ | ZX_VM_FLAG_PERM_WRITE | ZX_VM_FLAG_SPECIFIC_OVERWRITE,
-           &addr)) != ZX_OK) {
+  if ((status = zx::vmar::root_self()->map(
+           ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_SPECIFIC_OVERWRITE,
+           vmo->base_addr_ - info.base, new_vmo, 0, vmo->size_, &addr)) != ZX_OK) {
     fprintf(stderr, "vmar map failed with %s\n", zx_status_get_string(status));
     return false;
   }
-  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
 
   vmo->base_val_ = next_base_;
   next_base_ += (vmo->size_ / sizeof(uint64_t));
 
-  *old_vmo = fbl::move(vmo->vmo_);
-  vmo->vmo_ = fbl::move(new_vmo);
+  *old_vmo = std::move(vmo->vmo_);
+  vmo->vmo_ = std::move(new_vmo);
 
   return true;
 }
@@ -289,9 +275,8 @@ void UserPager::ReleaseVmo(Vmo* vmo) {
     return;
   }
 
-  zx_vmar_unmap(zx_vmar_root_self(), vmo->base_addr_, vmo->size_);
-  // Release the raw pointer returned by erase.
-  delete vmos_.erase(*vmo);
+  zx::vmar::root_self()->unmap(vmo->base_addr_, vmo->size_);
+  vmos_.erase(*vmo);
 }
 
 bool UserPager::WaitForPageRead(Vmo* vmo, uint64_t page_offset, uint64_t page_count,
@@ -321,14 +306,12 @@ bool UserPager::WaitForPageComplete(uint64_t key, zx_time_t deadline) {
 
 bool UserPager::WaitForRequest(uint64_t key, const zx_packet_page_request& req,
                                zx_time_t deadline) {
-  // Use field assignment rather than a designated initializer: the legacy 2018
-  // GCC rejects designated initialization of the union member (.page_request)
-  // as a non-trivial designated initializer.
-  zx_port_packet_t expected = {};
-  expected.key = key;
-  expected.type = ZX_PKT_TYPE_PAGE_REQUEST;
-  expected.status = ZX_OK;
-  expected.page_request = req;
+  zx_port_packet_t expected = {
+      .key = key,
+      .type = ZX_PKT_TYPE_PAGE_REQUEST,
+      .status = ZX_OK,
+      .page_request = req,
+  };
 
   return WaitForRequest(
       [expected](const zx_port_packet& actual) -> bool {
@@ -367,17 +350,16 @@ bool UserPager::GetPageRequest(Vmo* vmo, uint16_t command, zx_time_t deadline, u
       deadline);
 }
 
-bool UserPager::WaitForRequest(fbl::Function<bool(const zx_port_packet_t& packet)> cmp_fn,
+bool UserPager::WaitForRequest(fit::function<bool(const zx_port_packet_t& packet)> cmp_fn,
                                zx_time_t deadline) {
   for (auto& iter : requests_) {
     if (cmp_fn(iter.req)) {
       requests_.erase(iter);
-      delete &iter;
       return true;
     }
   }
 
-  zx_time_t now = zx_clock_get(ZX_CLOCK_MONOTONIC);
+  zx_time_t now = zx_clock_get_monotonic();
   if (deadline < now) {
     deadline = now;
   }
@@ -385,19 +367,18 @@ bool UserPager::WaitForRequest(fbl::Function<bool(const zx_port_packet_t& packet
     zx_port_packet_t actual_packet;
     // TODO: this can block forever if the thread that's
     // supposed to generate the request unexpectedly dies.
-    zx_status_t status = port_.wait(zx::time(deadline), &actual_packet, 0);
+    zx_status_t status = port_.wait(zx::time(deadline), &actual_packet);
     if (status == ZX_OK) {
       if (cmp_fn(actual_packet)) {
         return true;
       }
 
-      // Store pending requests as raw intrusive-list nodes.
-      auto req = new request_t;
+      auto req = std::make_unique<request>();
       req->req = actual_packet;
-      requests_.push_front(req);
+      requests_.push_front(std::move(req));
     } else {
       // Don't advance now on success, to make sure we read any pending requests
-      now = zx_clock_get(ZX_CLOCK_MONOTONIC);
+      now = zx_clock_get_monotonic();
     }
   }
   return false;
@@ -427,7 +408,7 @@ bool UserPager::SupplyPages(Vmo* paged_vmo, uint64_t dest_offset, uint64_t lengt
     cur++;
   }
 
-  return SupplyPages(paged_vmo, dest_offset, length, fbl::move(vmo), src_offset);
+  return SupplyPages(paged_vmo, dest_offset, length, std::move(vmo), src_offset);
 }
 
 bool UserPager::SupplyPages(Vmo* paged_vmo, uint64_t dest_offset, uint64_t length, zx::vmo src,
@@ -531,8 +512,8 @@ bool UserPager::VerifyDirtyRanges(Vmo* paged_vmo, zx_vmo_dirty_range_t* dirty_ra
     return false;
   }
 
-  if ((status = zx_vmar_map(zx_vmar_root_self(), 0, tmp_vmo.get(), 0, kVmoSize,
-                            ZX_VM_FLAG_PERM_READ | ZX_VM_FLAG_PERM_WRITE, &buf)) != ZX_OK) {
+  if ((status = zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, tmp_vmo, 0,
+                                           kVmoSize, &buf)) != ZX_OK) {
     fprintf(stderr, "vmar map failed with %s\n", zx_status_get_string(status));
     return false;
   }
@@ -561,8 +542,8 @@ bool UserPager::VerifyDirtyRangesHelper(Vmo* paged_vmo,
   // Make an initial call to verify the total number of dirty ranges, before we get into the loop
   // and advance start per iteration.
   uint64_t avail = 0;
-  zx_status_t status = pager_.query_dirty_ranges(paged_vmo->vmo_, 0, paged_vmo->size_, nullptr, 0, nullptr, &avail);
-
+  zx_status_t status = zx_pager_query_dirty_ranges(pager_.get(), paged_vmo->vmo_.get(), 0,
+                                                   paged_vmo->size_, nullptr, 0, nullptr, &avail);
   if (status != ZX_OK) {
     fprintf(stderr, "query dirty ranges failed with %s\n", zx_status_get_string(status));
     return false;
@@ -574,7 +555,8 @@ bool UserPager::VerifyDirtyRangesHelper(Vmo* paged_vmo,
   }
 
   do {
-    status = pager_.query_dirty_ranges(paged_vmo->vmo_, start, paged_vmo->size_ - start, (void*)ranges_buf,
+    status = zx_pager_query_dirty_ranges(pager_.get(), paged_vmo->vmo_.get(), start,
+                                         paged_vmo->size_ - start, (void*)ranges_buf,
                                          ranges_buf_size, num_ranges_buf, &avail);
     if (status != ZX_OK) {
       fprintf(stderr, "query dirty ranges failed with %s\n", zx_status_get_string(status));
@@ -629,18 +611,22 @@ bool UserPager::VerifyDirtyRangesHelper(Vmo* paged_vmo,
 }
 
 void UserPager::PageFaultHandler() {
-  // SupplyPages allocates the aux VMO per request in this port.
+  zx::vmo aux_vmo;
+  zx_status_t status = zx::vmo::create(zx_system_get_page_size(), 0, &aux_vmo);
+  ZX_ASSERT(status == ZX_OK);
   while (1) {
     zx_port_packet_t actual_packet;
-    zx_status_t status = port_.wait(zx::time::infinite(), &actual_packet, 0);
+    status = port_.wait(zx::time::infinite(), &actual_packet);
     if (status != ZX_OK) {
       fprintf(stderr, "Unexpected err %s waiting on port\n", zx_status_get_string(status));
       return;
     }
     if (actual_packet.key == kShutdownKey) {
+      ZX_ASSERT(actual_packet.type == ZX_PKT_TYPE_SIGNAL_ONE);
       return;
     }
-    if (actual_packet.type == ZX_PKT_TYPE_PAGE_REQUEST) {
+    ZX_ASSERT(actual_packet.type == ZX_PKT_TYPE_PAGE_REQUEST);
+    if (actual_packet.page_request.command == ZX_PAGER_VMO_READ) {
       // Just brute force find matching VMO keys, no need for efficiency.
       for (auto& vmo : vmos_) {
         if (vmo.GetKey() == actual_packet.key) {
