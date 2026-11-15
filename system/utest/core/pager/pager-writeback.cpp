@@ -430,7 +430,7 @@ TEST(PagerWriteback, NoDirtyRequestsForClones) {
   ASSERT_NOT_NULL(clone);
 
   // Write to the clone.
-  TestThread t1([clone]() -> bool {
+  TestThread t1([clone = clone.get()]() -> bool {
     uint8_t data[kNumPages * zx_system_get_page_size()];
     memset(data, 0xc, kNumPages * zx_system_get_page_size());
     return clone->vmo().write(data, 0, kNumPages * zx_system_get_page_size()) == ZX_OK;

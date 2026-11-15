@@ -614,7 +614,7 @@ VMO_VMAR_TEST(Pager, DecommitOnDetachTest) {
   auto clone = vmo->Clone();
 
   // Reading the first page via the clone should create a read request packet.
-  TestThread t1([clone, check_vmar]() -> bool {
+  TestThread t1([clone = clone.get(), check_vmar]() -> bool {
     return check_buffer(clone, 0, 1, check_vmar);
   });
   ASSERT_TRUE(t1.Start());
@@ -649,7 +649,7 @@ VMO_VMAR_TEST(Pager, DecommitOnDetachTest) {
   }
 
   // Try to access the first page from the clone. This should also fail.
-  TestThread t3([clone, check_vmar]() -> bool {
+  TestThread t3([clone = clone.get(), check_vmar]() -> bool {
     return check_buffer(clone, 0, 1, check_vmar);
   });
   ASSERT_TRUE(t3.Start());
@@ -670,7 +670,7 @@ VMO_VMAR_TEST(Pager, DecommitOnDetachTest) {
   }
 
   // Try to access the second page from the clone. This should also fail.
-  TestThread t5([clone, check_vmar]() -> bool {
+  TestThread t5([clone = clone.get(), check_vmar]() -> bool {
     return check_buffer(clone, 0, 1, check_vmar);
   });
   ASSERT_TRUE(t5.Start());
@@ -877,8 +877,7 @@ VMO_VMAR_TEST(Pager, CloneReadFromCloneTest) {
   auto clone = vmo->Clone();
   ASSERT_NOT_NULL(clone);
 
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  TestThread t([clone, check_vmar]() -> bool {
+  TestThread t([clone = clone.get(), check_vmar]() -> bool {
     return check_buffer(clone, 0, 1, check_vmar);
   });
 
@@ -913,8 +912,7 @@ VMO_VMAR_TEST(Pager, CloneReadFromParentTest) {
 
   ASSERT_TRUE(t.Wait());
 
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  TestThread t2([clone, check_vmar]() -> bool {
+  TestThread t2([clone = clone.get(), check_vmar]() -> bool {
     return check_buffer(clone, 0, 1, check_vmar);
   });
 
@@ -937,8 +935,7 @@ VMO_VMAR_TEST(Pager, CloneSimultaneousReadTest) {
   ASSERT_NOT_NULL(clone);
 
   TestThread t([vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, 1, check_vmar); });
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  TestThread t2([clone, check_vmar]() -> bool {
+  TestThread t2([clone = clone.get(), check_vmar]() -> bool {
     return check_buffer(clone, 0, 1, check_vmar);
   });
 
@@ -972,11 +969,10 @@ VMO_VMAR_TEST(Pager, CloneSimultaneousChildReadTest) {
   auto clone2 = vmo->Clone();
   ASSERT_NOT_NULL(clone2);
 
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  TestThread t([clone, check_vmar]() -> bool {
+  TestThread t([clone = clone.get(), check_vmar]() -> bool {
     return check_buffer(clone, 0, 1, check_vmar);
   });
-  TestThread t2([clone = clone2, check_vmar]() -> bool {
+  TestThread t2([clone = clone2.get(), check_vmar]() -> bool {
     return check_buffer(clone, 0, 1, check_vmar);
   });
 
@@ -1008,8 +1004,7 @@ VMO_VMAR_TEST(Pager, CloneWriteToCloneTest) {
   auto clone = vmo->Clone();
   ASSERT_NOT_NULL(clone);
 
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  TestThread t([clone]() -> bool {
+  TestThread t([clone = clone.get()]() -> bool {
     *reinterpret_cast<uint64_t*>(clone->GetBaseAddr()) = 0xdeadbeef;
     return true;
   });
@@ -1041,14 +1036,12 @@ TEST(Pager, CloneDetachTest) {
   auto clone = vmo->Clone();
 
   // Read the second page.
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  TestThread t1([clone]() -> bool { return check_buffer(clone, 1, 1, true); });
+  TestThread t1([clone = clone.get()]() -> bool { return check_buffer(clone, 1, 1, true); });
   ASSERT_TRUE(t1.Start());
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 1, 1, ZX_TIME_INFINITE));
 
   // Write to the first page, forking it.
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  TestThread t2([clone]() -> bool {
+  TestThread t2([clone = clone.get()]() -> bool {
     // Fork a page in the clone.
     *reinterpret_cast<uint64_t*>(clone->GetBaseAddr()) = 0xdeadbeef;
     return true;
@@ -1072,8 +1065,7 @@ TEST(Pager, CloneDetachTest) {
 
   // Read the third page. This page was not previously paged in (and not forked either) and should
   // result in a fatal page fault.
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  TestThread t3([clone, &data]() -> bool {
+  TestThread t3([clone = clone.get(), &data]() -> bool {
     return check_buffer_data(clone, 2, 1, data.get(), true);
   });
   ASSERT_TRUE(t3.Start());
@@ -1082,8 +1074,7 @@ TEST(Pager, CloneDetachTest) {
 
   // Read the second page. This page was previously paged in but not forked, and should now have
   // been decomitted. Should result in a fatal page fault.
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  TestThread t4([clone, &data]() -> bool {
+  TestThread t4([clone = clone.get(), &data]() -> bool {
     return check_buffer_data(clone, 1, 1, data.get(), true);
   });
   ASSERT_TRUE(t4.Start());
@@ -1091,8 +1082,7 @@ TEST(Pager, CloneDetachTest) {
 
   // Read the first page and verify its contents. This page was forked in the clone and should still
   // be valid.
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  TestThread t5([clone]() -> bool {
+  TestThread t5([clone = clone.get()]() -> bool {
     return (*reinterpret_cast<uint64_t*>(clone->GetBaseAddr()) == 0xdeadbeef);
   });
   ASSERT_TRUE(t5.Start());
@@ -1112,7 +1102,7 @@ TEST(Pager, CloneCommitTest) {
   auto clone = vmo->Clone();
   ASSERT_NOT_NULL(clone);
 
-  TestThread t([clone]() -> bool { return clone->Commit(0, kNumPages); });
+  TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
 
   ASSERT_TRUE(t.Start());
 
@@ -1145,7 +1135,7 @@ TEST(Pager, CloneChainCommitTest) {
   auto clone = intermediate->Clone();
   ASSERT_NOT_NULL(clone);
 
-  TestThread t([clone]() -> bool { return clone->Commit(0, kNumPages); });
+  TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
 
   ASSERT_TRUE(t.Start());
 
@@ -1179,7 +1169,7 @@ TEST(Pager, CloneSplitCommitTest) {
   auto clone = vmo->Clone();
   ASSERT_NOT_NULL(clone);
 
-  TestThread t([clone]() -> bool { return clone->Commit(0, kNumPages); });
+  TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
 
   // Populate pages 1 and 2 of the parent vmo, and page 1 of the clone.
   ASSERT_TRUE(pager.SupplyPages(vmo, 1, 2));
@@ -2580,18 +2570,15 @@ TEST(Pager, CloneMightSeeIntermediateForks) {
 
   // Create a child that sees the full range, and put in an initial page fork
   // Create first child slightly inset.
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  Vmo* child = root_vmo->Clone(0, zx_system_get_page_size() * 16);
+  fbl::unique_ptr<Vmo> child = root_vmo->Clone(0, zx_system_get_page_size() * 16);
   ASSERT_NOT_NULL(child);
   uint64_t val = 1;
   EXPECT_OK(child->vmo().write(&val, zx_system_get_page_size() * 8, sizeof(uint64_t)));
 
   // Create two children of this, one in the fully empty half and one with the forked page.
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  Vmo* empty_child = child->Clone(0, zx_system_get_page_size() * 8);
+  fbl::unique_ptr<Vmo> empty_child = child->Clone(0, zx_system_get_page_size() * 8);
   ASSERT_NOT_NULL(empty_child);
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  Vmo* forked_child =
+  fbl::unique_ptr<Vmo> forked_child =
       child->Clone(zx_system_get_page_size() * 8, zx_system_get_page_size() * 8);
   ASSERT_NOT_NULL(forked_child);
 
@@ -2652,8 +2639,7 @@ TEST(Pager, CloneSeesCorrectParentPages) {
   ASSERT_TRUE(pager.StartTaggedPageFaultHandler());
 
   // Create first child slightly inset.
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  Vmo* child1 =
+  fbl::unique_ptr<Vmo> child1 =
       root_vmo->Clone(zx_system_get_page_size(), zx_system_get_page_size() * 14);
   ASSERT_NOT_NULL(child1);
 
@@ -2666,13 +2652,11 @@ TEST(Pager, CloneSeesCorrectParentPages) {
   EXPECT_OK(child1->vmo().write(&val, zx_system_get_page_size() * 8, sizeof(uint64_t)));
 
   // Create a child that covers the full range.
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  Vmo* child2 = child1->Clone();
+  fbl::unique_ptr<Vmo> child2 = child1->Clone();
 
   // Create children that should always have at least 1 forked page (in child1), and validate they
   // see it.
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  Vmo* child3 = child2->Clone(0, zx_system_get_page_size() * 4);
+  fbl::unique_ptr<Vmo> child3 = child2->Clone(0, zx_system_get_page_size() * 4);
   ASSERT_NOT_NULL(child2);
 
   EXPECT_OK(child3->vmo().read(&val, 0, sizeof(uint64_t)));
@@ -2680,8 +2664,7 @@ TEST(Pager, CloneSeesCorrectParentPages) {
   // Rest of the vmo should be unchanged.
   EXPECT_TRUE(child3->CheckVmo(1, 3));
   // Hanging a large child in the non-forked portion of child3/2 should not see more of child2.
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  Vmo* child4 =
+  fbl::unique_ptr<Vmo> child4 =
       child3->Clone(zx_system_get_page_size(), zx_system_get_page_size() * 4);
   ASSERT_NOT_NULL(child4);
   // First 3 pages should be original content, full view back to the root and no forked pages.
@@ -2691,9 +2674,8 @@ TEST(Pager, CloneSeesCorrectParentPages) {
   EXPECT_OK(child4->vmo().read(&val, zx_system_get_page_size() * 3, sizeof(uint64_t)));
   EXPECT_NE(val, 2u);
   EXPECT_EQ(val, 0u);
-  // Vmo nodes are owned by UserPager, so delete them explicitly here.
-  delete child4;
-  delete child3;
+  child4.reset();
+  child3.reset();
 
   child3 = child2->Clone(zx_system_get_page_size(), zx_system_get_page_size() * 7);
   ASSERT_NOT_NULL(child3);
@@ -2709,12 +2691,10 @@ TEST(Pager, CloneSeesCorrectParentPages) {
   val = 4;
   EXPECT_OK(child4->vmo().write(&val, 0, sizeof(uint64_t)));
   // Now create a child larger than child4
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  Vmo* child5 = child4->Clone(0, zx_system_get_page_size() * 10);
+  fbl::unique_ptr<Vmo> child5 = child4->Clone(0, zx_system_get_page_size() * 10);
   ASSERT_NOT_NULL(child5);
   // Now create a child that skips the forked page in child 4, but sees the forked page in child1.
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  Vmo* child6 =
+  fbl::unique_ptr<Vmo> child6 =
       child5->Clone(zx_system_get_page_size(), zx_system_get_page_size() * 7);
   ASSERT_NOT_NULL(child6);
   // Although we see the forked page in child1, due to our intermediate parent (child4) having a
@@ -2745,8 +2725,7 @@ TEST(Pager, CloneCommitSingleBatch) {
   auto clone = vmo->Clone();
   ASSERT_NOT_NULL(clone);
 
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  TestThread t([clone]() -> bool { return clone->Commit(0, kNumPages); });
+  TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
 
   ASSERT_TRUE(t.Start());
 
@@ -2779,8 +2758,7 @@ TEST(Pager, CloneCommitTwoBatches) {
   auto clone = vmo->Clone();
   ASSERT_NOT_NULL(clone);
 
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  TestThread t([clone]() -> bool { return clone->Commit(0, kNumPages); });
+  TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
 
   // Populate pages 2 in the parent, so it's already present before committing the clone.
   ASSERT_TRUE(pager.SupplyPages(vmo, 2, 1));
@@ -2820,8 +2798,7 @@ TEST(Pager, CloneCommitMultipleBatches) {
   auto clone = vmo->Clone();
   ASSERT_NOT_NULL(clone);
 
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  TestThread t([clone]() -> bool { return clone->Commit(0, kNumPages); });
+  TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
 
   // Populate pages 2 and 5 in the parent, so that the commit gets split up into 3 batch requests.
   ASSERT_TRUE(pager.SupplyPages(vmo, 2, 1));
@@ -2866,8 +2843,7 @@ TEST(Pager, CloneCommitRandomBatches) {
   auto clone = vmo->Clone();
   ASSERT_NOT_NULL(clone);
 
-  // Clone returns a raw Vmo pointer owned by UserPager.
-  TestThread t([clone]() -> bool { return clone->Commit(0, kNumPages); });
+  TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
 
   // Populate around 25% of the parent's pages.
   fbl::Vector<uint64_t> populated_offsets;
@@ -3066,7 +3042,7 @@ TEST(Pager, EvictionHintsWithClones) {
   clone->vmo().write(&data, 25 * zx_system_get_page_size(), sizeof(data));
 
   // Hint ALWAYS_NEED on a range including the forked page.
-  TestThread t1([clone]() -> bool {
+  TestThread t1([clone = clone.get()]() -> bool {
     return clone->vmo().op_range(ZX_VMO_OP_ALWAYS_NEED, 23 * zx_system_get_page_size(),
                                  4 * zx_system_get_page_size(), nullptr, 0) == ZX_OK;
   });
@@ -3092,7 +3068,7 @@ TEST(Pager, EvictionHintsWithClones) {
   clone->vmo().write(&data, 30 * zx_system_get_page_size(), sizeof(data));
 
   // Hinting should work through the second level clone too.
-  TestThread t2([clone = clone2]() -> bool {
+  TestThread t2([clone = clone2.get()]() -> bool {
     return clone->vmo().op_range(ZX_VMO_OP_ALWAYS_NEED, 29 * zx_system_get_page_size(),
                                  3 * zx_system_get_page_size(), nullptr, 0) == ZX_OK;
   });
