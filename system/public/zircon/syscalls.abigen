@@ -845,6 +845,10 @@ syscall vqueue_notifier_bind_vcpu
     (handle: zx_handle_t, vcpu_id: uint32_t, vcpu: zx_handle_t)
     returns (zx_status_t);
 
+syscall vcpu_stop
+    (vcpu: zx_handle_t)
+    returns (zx_status_t);
+
 # Fifo calls in bytes rather than elements
 
 syscall fifo_read_old

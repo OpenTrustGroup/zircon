@@ -169,6 +169,20 @@ zx_status_t sys_vcpu_interrupt(zx_handle_t vcpu_handle, uint32_t vector) {
     return vcpu->Interrupt(vector);
 }
 
+// Nebula's call: makes the vCPU's zx_vcpu_resume return ZX_ERR_STOP, now
+// or at its next guest entry, so that the VMM can join its thread.
+zx_status_t sys_vcpu_stop(zx_handle_t vcpu_handle) {
+    auto up = ProcessDispatcher::GetCurrent();
+
+    fbl::RefPtr<VcpuDispatcher> vcpu;
+    zx_status_t status = up->GetDispatcherWithRights(vcpu_handle, ZX_RIGHT_SIGNAL, &vcpu);
+    if (status != ZX_OK)
+        return status;
+
+    vcpu->Stop();
+    return ZX_OK;
+}
+
 zx_status_t sys_vcpu_read_state(zx_handle_t vcpu_handle, uint32_t kind,
                                 user_out_ptr<void> user_buffer, uint32_t len) {
     auto up = ProcessDispatcher::GetCurrent();

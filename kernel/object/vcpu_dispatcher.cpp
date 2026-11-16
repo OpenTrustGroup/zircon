@@ -48,6 +48,11 @@ zx_status_t VcpuDispatcher::Interrupt(uint32_t vector) {
     return vcpu_->Interrupt(vector);
 }
 
+void VcpuDispatcher::Stop() {
+    canary_.Assert();
+    vcpu_->Stop();
+}
+
 zx_status_t VcpuDispatcher::ReadState(uint32_t kind, void* buffer, uint32_t len) const {
     canary_.Assert();
     return vcpu_->ReadState(kind, buffer, len);

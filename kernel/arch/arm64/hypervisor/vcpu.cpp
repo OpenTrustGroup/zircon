@@ -229,6 +229,10 @@ zx_status_t Vcpu::Resume(zx_port_packet_t* packet) {
         if (thread_->signals & THREAD_SIGNAL_SUSPEND) {
             return ZX_ERR_INTERNAL_INTR_RETRY;
         }
+        // And a stop (zx_vcpu_stop) ends this resume.
+        if (gich_state_.interrupt_tracker.TakeStop()) {
+            return ZX_ERR_STOP;
+        }
         uint32_t misr = 0;
         // Pending interrupts reach the guest through the list registers alone,
         // as upstream does. Raising HCR_EL2.VI as well made the guest take an
@@ -280,7 +284,20 @@ zx_status_t Vcpu::Resume(zx_port_packet_t* packet) {
             dprintf(INFO, "VCPU resume failed: %d\n", status);
         }
     } while (status == ZX_OK);
+    if (status == ZX_ERR_STOP) {
+        // A stop ended a wait for an interrupt: it has been served.
+        gich_state_.interrupt_tracker.TakeStop();
+    }
     return status == ZX_ERR_NEXT ? ZX_OK : status;
+}
+
+void Vcpu::Stop() {
+    gich_state_.interrupt_tracker.Stop();
+    // A vCPU in the guest exits on the IPI and sees the stop before it
+    // enters again.
+    if (running_.load()) {
+        mp_reschedule(cpu_num_to_mask(hypervisor::cpu_of(vpid_)), MP_RESCHEDULE_FLAG_USE_IPI);
+    }
 }
 
 zx_status_t Vcpu::Interrupt(uint32_t vector) {

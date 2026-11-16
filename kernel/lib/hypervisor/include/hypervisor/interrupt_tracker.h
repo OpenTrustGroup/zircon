@@ -8,6 +8,7 @@
 
 #include <bitmap/raw-bitmap.h>
 #include <bitmap/storage.h>
+#include <fbl/atomic.h>
 #include <hypervisor/ktrace.h>
 #include <hypervisor/state_invalidator.h>
 #include <kernel/auto_lock.h>
@@ -79,6 +80,18 @@ public:
         return ZX_OK;
     }
 
+    // Asks the vCPU to stop (zx_vcpu_stop): a Wait in progress or to come
+    // returns ZX_ERR_STOP until TakeStop clears the request.
+    void Stop() {
+        stopped_.store(true);
+        event_signal(&event_, true);
+    }
+
+    // Whether a stop was asked for; clears the request.
+    bool TakeStop() {
+        return stopped_.exchange(false);
+    }
+
     // Waits for an interrupt.
     zx_status_t Wait(StateInvalidator* invalidator) {
         if (invalidator != nullptr) {
@@ -86,6 +99,10 @@ public:
         }
         ktrace_vcpu(TAG_VCPU_BLOCK, VCPU_INTERRUPT);
         do {
+            if (stopped_.load()) {
+                ktrace_vcpu(TAG_VCPU_UNBLOCK, VCPU_INTERRUPT);
+                return ZX_ERR_STOP;
+            }
             zx_status_t status = event_wait_deadline(&event_, ZX_TIME_INFINITE, true);
             if (status != ZX_OK) {
                 ktrace_vcpu(TAG_VCPU_UNBLOCK, VCPU_INTERRUPT);
@@ -93,13 +110,14 @@ public:
                 // which zx_vcpu_resume does; it must not end the guest.
                 return status == ZX_ERR_INTERNAL_INTR_RETRY ? status : ZX_ERR_CANCELED;
             }
-        } while (!Pending());
+        } while (!Pending() || stopped_.load());
         ktrace_vcpu(TAG_VCPU_UNBLOCK, VCPU_INTERRUPT);
         return ZX_OK;
     }
 
 private:
     event_t event_;
+    fbl::atomic_bool stopped_{false};
     SpinLock lock_;
     bitmap::RawBitmapGeneric<bitmap::FixedStorage<N>> bitmap_;
 

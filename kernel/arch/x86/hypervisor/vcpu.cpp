@@ -724,6 +724,10 @@ zx_status_t Vcpu::Resume(zx_port_packet_t* packet) {
         return ZX_ERR_BAD_STATE;
     zx_status_t status;
     do {
+        // A stop (zx_vcpu_stop) ends this resume.
+        if (local_apic_state_.interrupt_tracker.TakeStop()) {
+            return ZX_ERR_STOP;
+        }
         AutoVmcs vmcs(vmcs_page_.PhysicalAddress());
         status = local_apic_maybe_interrupt(&vmcs, &local_apic_state_);
         if (status != ZX_OK) {
@@ -759,7 +763,20 @@ zx_status_t Vcpu::Resume(zx_port_packet_t* packet) {
                                     packet);
         }
     } while (status == ZX_OK);
+    if (status == ZX_ERR_STOP) {
+        // A stop ended a wait for an interrupt: it has been served.
+        local_apic_state_.interrupt_tracker.TakeStop();
+    }
     return status == ZX_ERR_NEXT ? ZX_OK : status;
+}
+
+void Vcpu::Stop() {
+    local_apic_state_.interrupt_tracker.Stop();
+    // A vCPU in the guest exits on the IPI and sees the stop before it
+    // enters again.
+    if (running_.load()) {
+        mp_reschedule(cpu_num_to_mask(hypervisor::cpu_of(vpid_)), MP_RESCHEDULE_FLAG_USE_IPI);
+    }
 }
 
 void vmx_exit(VmxState* vmx_state) {

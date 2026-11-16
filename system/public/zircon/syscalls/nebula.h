@@ -215,10 +215,6 @@ static inline zx_status_t zx_guest_set_wakeup_irqs(zx_handle_t guest, const uint
     return ZX_ERR_NOT_SUPPORTED;
 }
 
-static inline zx_status_t zx_vcpu_stop(zx_handle_t vcpu) {
-    return ZX_ERR_NOT_SUPPORTED;
-}
-
 static inline zx_status_t zx_vcpu_inject_exception(zx_handle_t vcpu, uint64_t addr) {
     return ZX_ERR_NOT_SUPPORTED;
 }
