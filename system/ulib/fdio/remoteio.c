@@ -193,7 +193,7 @@ static zx_status_t zxrio_txn(zxrio_t* rio, zxrio_msg_t* msg) {
 
     // check for protocol errors
     if (!is_rio_message_reply_valid(msg, dsize) ||
-        (ZXRIO_OP(msg->op) != request_op)) {
+        (ZXRIO_OP(msg->op) != request_op && ZXRIO_OP(msg->op) != ZXRIO_STATUS)) {
         r = ZX_ERR_IO;
         goto fail_discard_handles;
     }

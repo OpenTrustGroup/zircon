@@ -34,6 +34,10 @@ __BEGIN_CDECLS
 #define ZXRIO_FIDL_ORD     0x80000000
 
 // RIO Ordinals
+// A reply's op in Nebula's protocol, which servers written for Nebula's fdio
+// (garnet's Rust mount-root bridge) send: this fdio's servers echo the
+// request's op, and its clients take either.
+#define ZXRIO_STATUS       0x00000000
 #define ZXRIO_CLOSE        0x00000001
 #define ZXRIO_CLONE       (0x00000002 | ZXRIO_ONE_HANDLE)
 #define ZXRIO_OPEN        (0x00000003 | ZXRIO_ONE_HANDLE)

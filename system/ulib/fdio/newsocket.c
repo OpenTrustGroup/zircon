@@ -623,7 +623,7 @@ static zx_status_t zxsio_txn(zxsio_t* sio, zxsio_msg_t* msg) {
     size_t dsize = (size_t)r;
     // check for protocol errors
     if (!is_rio_message_reply_valid(msg, dsize) ||
-        (ZXRIO_OP(msg->op) != request_op)) {
+        (ZXRIO_OP(msg->op) != request_op && ZXRIO_OP(msg->op) != ZXRIO_STATUS)) {
         return ZX_ERR_IO;
     }
     return msg->arg;
