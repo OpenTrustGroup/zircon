@@ -29,7 +29,11 @@ MODULES += \
     kernel/object \
     kernel/syscalls \
 
+# crashanalyzer: devmgr starts it for a process's unhandled exception, and
+# it answers a backtrace request (crashlogger_request_backtrace, garnet's
+# Rust debug crate) by printing the backtrace and resuming the thread.
 MODULES += \
+    system/core/crashanalyzer \
     system/core/crashlogger \
     system/core/crashsvc \
     system/core/devmgr \
