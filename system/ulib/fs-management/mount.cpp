@@ -238,6 +238,9 @@ zx_status_t Mounter::Mount(unique_fd device, disk_format_t format,
         // The Fxfs server binary is packaged into bootfs so block-watcher can
         // launch it during early boot, before /system (pkgfs) is serving.
         return MountNativeFs("/boot/bin/fxfs", fbl::move(device), options, cb);
+    case DISK_FORMAT_LITTLEFS:
+        // garnet's LittleFS server, from its package.
+        return MountNativeFs("/system/bin/littlefs", fbl::move(device), options, cb);
     case DISK_FORMAT_FAT:
         return MountFat(fbl::move(device), options, cb);
     default:
@@ -291,6 +294,9 @@ disk_format_t detect_disk_format(int fd) {
 
     if (!memcmp(data, fxfs_magic, sizeof(fxfs_magic))) {
         return DISK_FORMAT_FXFS;
+    }
+    if (!memcmp(data + 8, littlefs_magic, sizeof(littlefs_magic))) {
+        return DISK_FORMAT_LITTLEFS;
     }
 
     if (!memcmp(data, blobfs_magic, sizeof(blobfs_magic))) {

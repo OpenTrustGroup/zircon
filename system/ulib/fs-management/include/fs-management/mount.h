@@ -30,6 +30,7 @@ typedef enum disk_format_type {
     DISK_FORMAT_FVM,
     DISK_FORMAT_ZXCRYPT,
     DISK_FORMAT_FXFS,
+    DISK_FORMAT_LITTLEFS,
 } disk_format_t;
 
 #define HEADER_SIZE 4096
@@ -57,6 +58,12 @@ static const uint8_t fvm_magic[8] = {
 // SUPER_BLOCK_MAGIC (0x514741c7522d20f5) stored little-endian.
 static const uint8_t fxfs_magic[8] = {
     0xf5, 0x20, 0x2d, 0x52, 0xc7, 0x41, 0x47, 0x51,
+};
+
+// LittleFS's superblock opens block 0: a 32-bit revision count, a 32-bit
+// tag, then the magic string "littlefs".
+static const uint8_t littlefs_magic[8] = {
+    0x6c, 0x69, 0x74, 0x74, 0x6c, 0x65, 0x66, 0x73,
 };
 
 static const uint8_t zxcrypt_magic[16] = {

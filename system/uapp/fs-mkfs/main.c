@@ -26,6 +26,7 @@ struct {
     {"minfs", DISK_FORMAT_MINFS},
     {"fat", DISK_FORMAT_FAT},
     {"fxfs", DISK_FORMAT_FXFS},
+    {"littlefs", DISK_FORMAT_LITTLEFS},
 };
 
 int usage(void) {
