@@ -19,6 +19,11 @@ zx_status_t Wait::Begin(async_t* async) {
 }
 
 zx_status_t Wait::Cancel(async_t* async) {
+    // A wait that is not pending has nothing to cancel, whatever |async| is,
+    // as in Nebula's library: machina cancels its connection waits this way,
+    // with no dispatcher, when a connection fails before it has waited.
+    if (!pending_)
+        return ZX_ERR_NOT_FOUND;
     zx_status_t status = async_cancel_wait(async, this);
     if (status == ZX_OK)
         pending_ = false;
