@@ -213,31 +213,7 @@ zx_status_t VmObjectDispatcher::RangeOp(uint32_t op, uint64_t offset, uint64_t s
         }
         // Support pager hint opcodes needed by pager tests.
         case ZX_VMO_OP_ALWAYS_NEED: {
-            if (offset + size < offset || offset + size > vmo_->size()) {
-                return ZX_ERR_OUT_OF_RANGE;
-            }
-            if (size == 0) {
-                return ZX_OK;
-            }
-            const uint64_t end = ROUNDUP(offset + size, static_cast<uint64_t>(PAGE_SIZE));
-            for (uint64_t off = ROUNDDOWN(offset, static_cast<uint64_t>(PAGE_SIZE)); off < end;
-                 off += PAGE_SIZE) {
-                zx_status_t status = vmo_->CommitRange(off, PAGE_SIZE, nullptr);
-                if (status == ZX_ERR_OUT_OF_RANGE) {
-                    // The VMO shrank out from under the hint (it was in bounds when
-                    // checked above). ALWAYS_NEED is best-effort, so terminate at the
-                    // new boundary instead of failing, matching upstream.
-                    break;
-                }
-                if (status != ZX_OK) {
-                    return status;
-                }
-            }
-            // Mark the now-resident pages always-needed so the evictor skips them.
-            // Best-effort: the commit above already succeeded, so ignore HintRange's
-            // status (e.g. a concurrent resize), matching the advisory nature of hints.
-            vmo_->HintRange(offset, size, VmObject::EvictionHint::AlwaysNeed);
-            return ZX_OK;
+            return vmo_->HintRange(offset, size, VmObject::EvictionHint::AlwaysNeed);
         }
         case ZX_VMO_OP_DONT_NEED: {
             return vmo_->HintRange(offset, size, VmObject::EvictionHint::DontNeed);

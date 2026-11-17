@@ -257,4 +257,68 @@ TEST(PagerLocal, SupplyDirtiedAuxPageIsClean) {
   ASSERT_TRUE(t.Wait());
 }
 
+// Tests that the ALWAYS_NEED hint leaves zero content alone: zero pages the pager supplied and the
+// gap a resize leaves past the end of the supplied range are neither committed nor dirtied, and
+// no DIRTY request is raised. Only a page the pager has to supply is brought in.
+TEST(PagerLocal, AlwaysNeedLeavesZeroContent) {
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(2, ZX_VMO_TRAP_DIRTY | ZX_VMO_RESIZABLE, &vmo));
+
+  // Page 0 is missing, page 1 is supplied as zeroes, and page 2 is a gap past the resize.
+  zx::vmo empty;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &empty));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 1, 1, fbl::move(empty)));
+  ASSERT_TRUE(vmo->Resize(3));
+
+  TestThread t([vmo]() -> bool {
+    return vmo->vmo().op_range(ZX_VMO_OP_ALWAYS_NEED, 0, 3 * zx_system_get_page_size(), nullptr,
+                               0) == ZX_OK;
+  });
+  ASSERT_TRUE(t.Start());
+
+  // Only the missing page is read in.
+  ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+  ASSERT_TRUE(t.Wait());
+
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+  ASSERT_EQ(zx_system_get_page_size(), CommittedBytes(vmo->vmo()));
+  zx_vmo_dirty_range_t range = {2, 1, ZX_VMO_DIRTY_RANGE_IS_ZERO};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+}
+
+// Tests that the ALWAYS_NEED hint is best effort, as upstream has it: a page the pager fails is
+// skipped and the hint goes on to the next, and a VMO the hint does not apply to still succeeds
+// even where it could not be read.
+TEST(PagerLocal, AlwaysNeedIsBestEffort) {
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmo(2, &vmo));
+
+  TestThread t([vmo]() -> bool {
+    return vmo->vmo().op_range(ZX_VMO_OP_ALWAYS_NEED, 0, 2 * zx_system_get_page_size(), nullptr,
+                               0) == ZX_OK;
+  });
+  ASSERT_TRUE(t.Start());
+
+  ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
+  ASSERT_TRUE(pager.FailPages(vmo, 0, 1));
+  ASSERT_TRUE(pager.WaitForPageRead(vmo, 1, 1, ZX_TIME_INFINITE));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 1, 1));
+  ASSERT_TRUE(t.Wait());
+
+  // An uncached anonymous VMO cannot be read through the kernel's mapping, but it takes no hint.
+  zx::vmo anon;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &anon));
+  ASSERT_OK(anon.set_cache_policy(ZX_CACHE_POLICY_UNCACHED));
+  ASSERT_OK(anon.op_range(ZX_VMO_OP_ALWAYS_NEED, 0, zx_system_get_page_size(), nullptr, 0));
+}
+
 }  // namespace pager_tests

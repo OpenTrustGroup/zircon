@@ -1066,8 +1066,9 @@ zx_status_t VmObjectPaged::HintRange(uint64_t offset, uint64_t len, EvictionHint
     }
 
     // Hints only apply to pager-backed VMOs. For other VMO types silently succeed,
-    // since hints are advisory and the kernel is free to ignore them.
-    if (!page_source_) {
+    // since hints are advisory and the kernel is free to ignore them. A clone of one is
+    // pager-backed too, and a hint through it applies to the pages it sees in the parent.
+    if (!is_pager_backed()) {
         return ZX_OK;
     }
 
@@ -1089,53 +1090,86 @@ void VmObjectPaged::PromoteRangeForReclamationLocked(uint64_t offset, uint64_t l
     const uint64_t start_offset = ROUNDDOWN(offset, PAGE_SIZE);
     const uint64_t end_offset = ROUNDUP(offset + len, PAGE_SIZE);
 
-    // 2018 has a flat copy-on-write hierarchy (no VmCowPages tree), so a resident
-    // page's backlink points at this VMO directly and there is no root/fork ownership
-    // walk to perform. Move each resident page that is neither pinned nor dirty into
-    // the DontNeed queue. The always_need bit, if set, is sticky and left untouched.
-    page_list_.ForEveryPageInRange(
-        [this](VmPageOrMarker* slot, uint64_t off) {
-            if (!slot->IsPage()) {
-                return ZX_ERR_NEXT;
-            }
-            vm_page_t* page = slot->Page();
-            if (page->object.get_object() == this && page->object.pin_count == 0 &&
-                (page->flags & VM_PAGE_PAGER_DIRTY) == 0) {
-                pmm_page_queues().MoveToPagerBackedDontNeed(page);
-            }
-            return ZX_ERR_NEXT;
-        },
-        start_offset, end_offset);
+    // As upstream does, look each page up through this VMO with no fault flags, which finds
+    // only an existing page, here or, through a clone, in the parent. The hint applies to a page
+    // owned by the VMO with the page source, not one forked into a clone; 2018 shares one lock
+    // across the clone hierarchy, so it is held for the owner too. Move each such page that is
+    // neither pinned nor dirty into the DontNeed queue. The always_need bit, if set, is sticky
+    // and left untouched.
+    for (uint64_t off = start_offset; off < end_offset; off += PAGE_SIZE) {
+        vm_page_t* page = nullptr;
+        if (GetPageLocked(off, 0, DirtyTrackingAction::None, nullptr, nullptr, &page, nullptr) !=
+            ZX_OK) {
+            continue;
+        }
+        VmObjectPaged* owner = page->object.get_object();
+        if (owner && owner->page_source_ && page->object.pin_count == 0 &&
+            (page->flags & VM_PAGE_PAGER_DIRTY) == 0) {
+            pmm_page_queues().MoveToPagerBackedDontNeed(page);
+        }
+    }
 }
 
 void VmObjectPaged::ProtectRangeFromReclamationLocked(uint64_t offset, uint64_t len) {
-    // Hints only apply to pager-backed VMOs.
-    if (!page_source_) {
-        return;
+    // The sole caller (HintRange) has already verified this VMO is pager-backed.
+    uint64_t cur_offset = ROUNDDOWN(offset, PAGE_SIZE);
+    uint64_t end_offset = ROUNDUP(offset + len, PAGE_SIZE);
+
+    LazyPageRequest page_request;
+    for (; cur_offset < end_offset; cur_offset += PAGE_SIZE) {
+        // Simulate a read fault, as upstream does. That brings in what the pager has to supply
+        // without forking the page into a clone, and leaves zero content -- a marker, or the gap
+        // past supply_zero_offset_ -- as it is rather than committing it as dirty.
+        vm_page_t* page = nullptr;
+        zx_status_t status = GetPageLocked(cur_offset, VMM_PF_FLAG_SW_FAULT,
+                                           DirtyTrackingAction::None, nullptr, &page_request,
+                                           &page, nullptr);
+
+        // Wait for the page to be supplied, dropping the lock meanwhile.
+        if (status == ZX_ERR_SHOULD_WAIT) {
+            lock_.Release();
+            status = page_request->Wait();
+            lock_.Acquire();
+
+            // The waiting thread is being killed or suspended. Stop rather than send a request
+            // for every page left that would be cancelled at once.
+            if (status == ZX_ERR_INTERNAL_INTR_KILLED || status == ZX_ERR_INTERNAL_INTR_RETRY) {
+                return;
+            }
+
+            // The size might have changed while the lock was dropped. Hint what is left of the
+            // range; the pages before it have already been hinted.
+            if (cur_offset >= size_) {
+                return;
+            }
+            if (end_offset > size_) {
+                end_offset = size_;
+            }
+            // On success the page is there now, so look at the same offset again. On failure
+            // move on, as hints are best effort.
+            if (status == ZX_OK) {
+                cur_offset -= PAGE_SIZE;
+            }
+            continue;
+        }
+
+        // Nothing to hint on an error, or on zero content, which is not a page. Move on.
+        if (status != ZX_OK || page == vm_get_zero_page()) {
+            continue;
+        }
+
+        // The hint applies to a page owned by the VMO with the page source, whether the pager
+        // supplied it or the kernel put it there, and not to one forked into a clone. Through a
+        // clone that is the page in the parent; 2018 shares one lock across the clone hierarchy,
+        // so it is held for the owner too. Set the sticky always_need bit, which
+        // RemovePageForEviction honors, and mark the page accessed so a page previously hinted
+        // DONT_NEED is no longer a prime eviction candidate.
+        VmObjectPaged* owner = page->object.get_object();
+        if (owner && owner->page_source_) {
+            page->object.always_need = 1;
+            pmm_page_queues().MarkAccessed(page);
+        }
     }
-
-    const uint64_t start_offset = ROUNDDOWN(offset, PAGE_SIZE);
-    const uint64_t end_offset = ROUNDUP(offset + len, PAGE_SIZE);
-
-    // The dispatcher has already committed (faulted in) this range, so operate on the
-    // resident pages directly. 2018 has a flat copy-on-write hierarchy, so ownership
-    // collapses to get_object() == this. Set the sticky always_need bit, which
-    // RemovePageForEviction honors, and mark the page accessed so it moves to the MRU
-    // queue: upstream relies on the lookup fault having done this, and it ensures a
-    // page previously hinted DONT_NEED is no longer a prime eviction candidate.
-    page_list_.ForEveryPageInRange(
-        [this](VmPageOrMarker* slot, uint64_t off) {
-            if (!slot->IsPage()) {
-                return ZX_ERR_NEXT;
-            }
-            vm_page_t* page = slot->Page();
-            if (page->object.get_object() == this) {
-                page->object.always_need = 1;
-                pmm_page_queues().MarkAccessed(page);
-            }
-            return ZX_ERR_NEXT;
-        },
-        start_offset, end_offset);
 }
 
 bool VmObjectPaged::RemovePageForEviction(vm_page_t* page, uint64_t offset,

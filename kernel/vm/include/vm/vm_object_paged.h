@@ -182,12 +182,14 @@ private:
 
     // Moves resident pages in the range into the DontNeed page queue so they are
     // reclaimed ahead of other pager-backed pages. Best effort: only applies to
-    // pages owned by this pager-backed VMO that are neither pinned nor dirty.
+    // pages owned by the VMO with the page source, this one or, through a clone, its
+    // parent, that are neither pinned nor dirty.
     void PromoteRangeForReclamationLocked(uint64_t offset, uint64_t len) TA_REQ(lock_);
 
-    // Sets the sticky always_need hint on resident pages in the range so the evictor
-    // skips them, and marks them accessed. Best effort: only applies to pages owned by
-    // this pager-backed VMO. The range is expected to already be committed.
+    // Faults the pages in the range in for reading, waiting on the pager with the lock
+    // dropped, then sets the sticky always_need hint on each so the evictor skips it, and
+    // marks it accessed. Best effort: only applies to pages owned by the VMO with the page
+    // source, this one or, through a clone, its parent; errors skip the page.
     void ProtectRangeFromReclamationLocked(uint64_t offset, uint64_t len) TA_REQ(lock_);
 
     // internal page list routine
