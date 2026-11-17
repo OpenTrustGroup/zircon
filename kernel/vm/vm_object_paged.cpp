@@ -306,6 +306,16 @@ zx_status_t VmObjectPaged::SupplyPages(uint64_t offset, uint64_t len, VmPageSpli
         // loaned-page borrowing (can_borrow_locked, pmm page borrowing) are absent in 2018, so the
         // page is added as supplied.
 
+        // Dirty state does exist now, kept in the page flags, and a page coming from the aux VMO
+        // can carry it: a write that finds a page already there marks it dirty, pager-backed or
+        // not. Upstream supplies every page Clean, so drop that state rather than handing the
+        // pager a page it would never be asked to dirty.
+        if (src_page.IsPage()) {
+            vm_page_t* page = src_page.Page();
+            page->flags = static_cast<uint8_t>(page->flags &
+                                               ~(VM_PAGE_PAGER_DIRTY | VM_PAGE_PAGER_CLEANING));
+        }
+
         // We only want to populate offsets that have true absence of content, so do not overwrite
         // anything in the page list.
         status = AddPageLocked(&src_page, offset, CanOverwriteContent::None, nullptr,

@@ -227,4 +227,34 @@ TEST(PagerLocal, CommitGapThenMarker) {
   ASSERT_EQ(2 * zx_system_get_page_size(), CommittedBytes(vmo->vmo()));
 }
 
+// Tests that a page the pager supplies starts out clean even when writing it into the aux VMO left
+// it marked dirty there, so it is not reported dirty and a write to it still asks the pager first.
+TEST(PagerLocal, SupplyDirtiedAuxPageIsClean) {
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, ZX_VMO_TRAP_DIRTY, &vmo));
+
+  // The second write finds the page the first one committed, which marks it dirty.
+  zx::vmo aux;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &aux));
+  uint64_t data = 0x1;
+  ASSERT_OK(aux.write(&data, 0, sizeof(data)));
+  data = 0x2;
+  ASSERT_OK(aux.write(&data, 0, sizeof(data)));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1, fbl::move(aux)));
+
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  TestThread t([vmo]() -> bool {
+    uint64_t data = 0x3;
+    return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK;
+  });
+  ASSERT_TRUE(t.Start());
+  ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+  ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
+  ASSERT_TRUE(t.Wait());
+}
+
 }  // namespace pager_tests
