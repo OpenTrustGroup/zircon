@@ -10,6 +10,7 @@
 #include <fbl/algorithm.h>
 #include <ktl/atomic.h>
 #include <list.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
 #include <zircon/compiler.h>
@@ -45,13 +46,11 @@ class VmObjectPaged;
 
 // core per page structure allocated at pmm arena creation time
 typedef struct vm_page {
-#if WITH_USER_PAGER
-    // A pager-backed page is queued and object-owned at the same time: the page
-    // queues thread a resident page onto an age or eviction queue while it still
-    // carries the owner backlink below. The link therefore lives outside the
-    // union.
+    // The link comes first, outside the union, in either configuration; that is where it was
+    // before the pager came. With the pager it also has to: a pager-backed page is queued and
+    // object-owned at the same time, as the page queues thread a resident page onto an age or
+    // eviction queue while it still carries the owner backlink below.
     struct list_node queue_node;
-#endif
     paddr_t paddr_priv; // use paddr() accessor
 
     struct {
@@ -60,25 +59,14 @@ typedef struct vm_page {
     };
 
     union {
-#if !WITH_USER_PAGER
-        // Nothing queues a resident page without the pager, so the link is only
-        // ever used while the page is free or in transit between the pmm and a
-        // VMO, and can share storage with the object fields. The page queues are
-        // the only writer of those fields and are not built here, so the storage
-        // never holds anything but the link.
-        struct list_node queue_node;
-#endif
         struct {
 #define VM_PAGE_OBJECT_PIN_COUNT_BITS 5
 #define VM_PAGE_OBJECT_MAX_PIN_COUNT ((1ul << VM_PAGE_OBJECT_PIN_COUNT_BITS) - 1)
 
-            // Backlink to the owning VmObjectPaged and the page's offset within it.
-            // Set when the page is inserted into a pager-backed VMO's page list; the
-            // page queues / evictor use it to locate and reclaim the page. Upstream
-            // stores a VmCowPages backlink here; 2018 has no VmCowPages, so this is the
-            // VmObjectPaged directly. Null for pages not owned by a paged VMO.
-            VmObjectPaged* object_priv;
-            uint64_t page_offset_priv;
+            uint8_t pin_count : VM_PAGE_OBJECT_PIN_COUNT_BITS;
+            // Sticky ZX_VMO_OP_ALWAYS_NEED hint: prefer to keep this page resident;
+            // eviction skips it unless overridden under memory pressure.
+            uint8_t always_need : 1;
 
             // Current PageQueues bucket (a PageQueue enum value). Updated as the page
             // ages / is hinted; read to select eviction candidates. Stored as an
@@ -90,10 +78,14 @@ typedef struct vm_page {
             // unchanged.
             ktl::atomic<uint8_t> page_queue_priv;
 
-            uint8_t pin_count : VM_PAGE_OBJECT_PIN_COUNT_BITS;
-            // Sticky ZX_VMO_OP_ALWAYS_NEED hint: prefer to keep this page resident;
-            // eviction skips it unless overridden under memory pressure.
-            uint8_t always_need : 1;
+#if WITH_USER_PAGER
+            // Backlink to the owning VmObjectPaged and the page's offset within it.
+            // Set when the page is inserted into a pager-backed VMO's page list; the
+            // page queues / evictor use it to locate and reclaim the page. Upstream
+            // stores a VmCowPages backlink here; 2018 has no VmCowPages, so this is the
+            // VmObjectPaged directly. Null for pages not owned by a paged VMO.
+            VmObjectPaged* object_priv;
+            uint64_t page_offset_priv;
 
             // Accessors mirroring upstream's vm_page.object surface.
             VmObjectPaged* get_object() const { return object_priv; }
@@ -104,6 +96,16 @@ typedef struct vm_page {
             }
             uint64_t get_page_offset() const { return page_offset_priv; }
             void set_page_offset(uint64_t offset) { page_offset_priv = offset; }
+#else
+            // Without the pager no page belongs to a pager-backed VMO and the page queues,
+            // the backlink's only writer, are not built, so there is no owner to record.
+            // The accessors stay so that their callers need no conditionals.
+            VmObjectPaged* get_object() const { return nullptr; }
+            void set_object(VmObjectPaged* obj) {}
+            void clear_object() {}
+            uint64_t get_page_offset() const { return 0; }
+            void set_page_offset(uint64_t offset) {}
+#endif
             // Returns a reference to the atomic queue index so callers can use the
             // full atomic surface (load/store/exchange/compare_exchange_weak). The
             // const overload returns a const reference; loads on it must use the
@@ -125,13 +127,17 @@ typedef struct vm_page {
     paddr_t paddr() const { return paddr_priv; }
 } vm_page_t;
 
-// assert that the page structure isn't growing uncontrollably. Grown from 0x20 to
-// hold the pager-backed backlink/offset/queue fields the page queues need.
+// assert that the page structure isn't growing uncontrollably.
 #if WITH_USER_PAGER
+// Grown from 0x20 to hold the pager-backed backlink and offset the page queues need.
 static_assert(sizeof(vm_page) == 0x38, "");
 #else
-// Keeping the queue link in the union buys back the 16 bytes it costs above.
-static_assert(sizeof(vm_page) == 0x28, "");
+// Without the pager the page keeps the size and field offsets it had before the pager came; the
+// pin count is still the union's first byte, and the hint bit and queue byte fit in its padding.
+static_assert(sizeof(vm_page) == 0x20, "");
+static_assert(offsetof(vm_page, queue_node) == 0x0, "");
+static_assert(offsetof(vm_page, paddr_priv) == 0x10, "");
+static_assert(offsetof(vm_page, object) == 0x1c, "");
 #endif
 
 // helpers
