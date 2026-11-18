@@ -68,7 +68,10 @@ zx_status_t VmObjectDispatcher::Create(fbl::RefPtr<VmObject> vmo,
 }
 
 VmObjectDispatcher::VmObjectDispatcher(fbl::RefPtr<VmObject> vmo, zx_koid_t pager_koid)
-    : SoloDispatcher(ZX_VMO_ZERO_CHILDREN), vmo_(vmo), pager_koid_(pager_koid),
+    : SoloDispatcher(ZX_VMO_ZERO_CHILDREN), vmo_(vmo),
+#if WITH_USER_PAGER
+      pager_koid_(pager_koid),
+#endif
       content_size_(vmo->size()) {
         vmo_->SetChildObserver(this);
     }

@@ -62,7 +62,12 @@ public:
     zx_status_t SetMappingCachePolicy(uint32_t cache_policy);
 
     const fbl::RefPtr<VmObject>& vmo() const { return vmo_; }
+#if WITH_USER_PAGER
     zx_koid_t pager_koid() const { return pager_koid_; }
+#else
+    // Without the pager no VMO is pager-backed.
+    zx_koid_t pager_koid() const { return ZX_KOID_INVALID; }
+#endif
 
 private:
     explicit VmObjectDispatcher(fbl::RefPtr<VmObject> vmo, zx_koid_t pager_koid = 0);
@@ -74,7 +79,9 @@ private:
     // except during destruction.
     fbl::RefPtr<VmObject> const vmo_;
 
+#if WITH_USER_PAGER
     const zx_koid_t pager_koid_;
+#endif
 
     uint64_t content_size_ TA_GUARDED(get_lock());
 

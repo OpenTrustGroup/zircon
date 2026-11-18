@@ -870,7 +870,9 @@ void VmObjectPaged::DetachSource() {
         // Preserve detached state so future missing pages fail.
         page_source_->Detach();
         page_source_ = nullptr;
+#if WITH_USER_PAGER
         page_source_detached_ = true;
+#endif
         if (size_ > 0) {
             // Decommit pager-backed pages and tear down stale mappings.
             RangeChangeUpdateLocked(0, size_);
@@ -889,7 +891,9 @@ void VmObjectPaged::CloseSource() {
         fbl::AutoLock guard(&lock_);
         if (page_source_) {
             page_source = fbl::move(page_source_);
+#if WITH_USER_PAGER
             page_source_detached_ = true;
+#endif
             // Do NOT free the resident pages here. Unlike the destructor / DetachSource, CloseSource
             // runs on on_zero_handles while COW clones of this pager-backed VMO may still be alive
             // and reading the shared pages through parent_; freeing them would lose the clone's data.

@@ -54,8 +54,14 @@ public:
     bool is_contiguous() const override { return is_contiguous_; }
     bool is_pager_backed() const override
         TA_NO_THREAD_SAFETY_ANALYSIS {
+#if WITH_USER_PAGER
         // Treat detached pager-backed VMOs as pager-backed for clone faults.
         return page_source_ || page_source_detached_ || (parent_ && parent_->is_pager_backed());
+#else
+        // Only the pager gives a VMO a page source, so nothing is pager-backed without it, and a
+        // fault need not walk up the clone chain to learn that at every level.
+        return false;
+#endif
     }
 
     size_t AllocatedPagesInRange(uint64_t offset, uint64_t len) const override;
@@ -268,7 +274,12 @@ private:
 
     // Pager members.
     fbl::RefPtr<PageSource> page_source_;
+#if WITH_USER_PAGER
     bool page_source_detached_ TA_GUARDED(lock_) = false;
+#else
+    // Without the pager no VMO has a page source, so none is ever detached.
+    static constexpr bool page_source_detached_ = false;
+#endif
     // For a content-preserving source, the offset from which the kernel supplies zeroes instead
     // of asking the pager. It starts at the size, so nothing is implicitly zero to begin with,
     // and is clipped down when the VMO shrinks. A grow deliberately leaves it behind: the range
