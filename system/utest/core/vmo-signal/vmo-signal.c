@@ -47,6 +47,11 @@ static zx_status_t vmo_has_children(zx_handle_t vmo) {
     zx_signals_t signals;
     zx_status_t res = zx_object_wait_one(
         vmo, ZX_VMO_ZERO_CHILDREN, zx_deadline_after(2), &signals);
+    // ZX_VMO_ZERO_CHILDREN asserted means there are no children: the wait then succeeds, which
+    // must count as a failure here, not pass along as ZX_OK.
+    if (res == ZX_OK) {
+        return ZX_ERR_BAD_STATE;
+    }
     return (res == ZX_ERR_TIMED_OUT) ? ZX_OK : res;
 }
 

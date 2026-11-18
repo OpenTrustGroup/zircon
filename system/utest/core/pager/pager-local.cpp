@@ -130,6 +130,47 @@ TEST(PagerLocal, ResizeCloneWriteLeavesParentGap) {
   ASSERT_EQ(0u, parent_data);
 }
 
+// Tests that a clone of a pager-backed clone stays the child of the clone it was made from, even
+// when that clone holds no page of its own: the middle clone has a child, the new clone names it
+// as its parent, and shrinking the middle clone cuts the new clone's view of the pager's pages.
+TEST(PagerLocal, CloneOfCloneStaysChild) {
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmo(2, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 2));
+  const uint64_t page_size = zx_system_get_page_size();
+
+  zx::vmo clone;
+  ASSERT_OK(vmo->vmo().clone(ZX_VMO_CLONE_COPY_ON_WRITE, 0, 2 * page_size, &clone));
+  zx::vmo clone2;
+  ASSERT_OK(clone.clone(ZX_VMO_CLONE_COPY_ON_WRITE, 0, 2 * page_size, &clone2));
+
+  zx_signals_t pending = 0;
+  ASSERT_EQ(ZX_ERR_TIMED_OUT, clone.wait_one(ZX_VMO_ZERO_CHILDREN, zx::time(), &pending));
+  ASSERT_EQ(0u, pending & ZX_VMO_ZERO_CHILDREN);
+
+  zx_info_handle_basic_t clone_basic;
+  ASSERT_OK(clone.get_info(ZX_INFO_HANDLE_BASIC, &clone_basic, sizeof(clone_basic), nullptr,
+                           nullptr));
+  zx_info_vmo_t clone2_info;
+  ASSERT_OK(clone2.get_info(ZX_INFO_VMO, &clone2_info, sizeof(clone2_info), nullptr, nullptr));
+  ASSERT_EQ(clone_basic.koid, clone2_info.parent_koid);
+
+  uint64_t parent_data = 0;
+  ASSERT_OK(vmo->vmo().read(&parent_data, page_size, sizeof(parent_data)));
+  ASSERT_NE(0u, parent_data);
+  ASSERT_OK(clone.set_size(page_size));
+  ASSERT_OK(clone.set_size(2 * page_size));
+  uint64_t data = 1;
+  ASSERT_OK(clone2.read(&data, page_size, sizeof(data)));
+  ASSERT_EQ(0u, data);
+
+  clone2.reset();
+  ASSERT_OK(clone.wait_one(ZX_VMO_ZERO_CHILDREN, zx::time(), &pending));
+}
+
 // Tests that populating a mapping over zero pages the pager supplied neither commits pages nor
 // raises a request. Populating a mapping is not a write to the content, so the markers stay for a
 // fault to resolve, and a read through the mapping sees zeroes. This holds whether or not the VMO

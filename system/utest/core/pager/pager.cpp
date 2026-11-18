@@ -2615,8 +2615,10 @@ TEST(Pager, CloneMightSeeIntermediateForks) {
   // original contents, and forked_child should see the forked. The commented out checks represent
   // the equally correct, but not current implementation, behavior.
   EXPECT_OK(empty_child->vmo().read(&val, zx_system_get_page_size(), sizeof(uint64_t)));
-  // EXPECT_EQ(val, 6u);
-  EXPECT_TRUE(empty_child->CheckVmo(1, 1));
+  // This tree keeps empty_child under child rather than hanging it off root_vmo, so it is the
+  // other, equally correct, behavior that holds here: empty_child sees what child wrote.
+  EXPECT_EQ(val, 6u);
+  // EXPECT_TRUE(empty_child->CheckVmo(1, 1));
   EXPECT_OK(forked_child->vmo().read(&val, zx_system_get_page_size() * 2, sizeof(uint64_t)));
   EXPECT_EQ(val, 7u);
   // EXPECT_TRUE(forked_child->CheckVmo(2, 1));

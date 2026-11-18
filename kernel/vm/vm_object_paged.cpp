@@ -924,7 +924,6 @@ zx_status_t VmObjectPaged::CloneCOW(uint64_t offset, uint64_t size, bool copy_na
     if (status != ZX_OK)
         return status;
 
-    // Select a higher parent for empty clone ranges to preserve COW clipping.
     fbl::AllocChecker ac;
     auto vmo = fbl::AdoptRef<VmObjectPaged>(new (&ac) VmObjectPaged(pmm_alloc_flags_, size, fbl::WrapRefPtr(this),
                                                                     false /* is_contiguous */));
@@ -933,29 +932,15 @@ zx_status_t VmObjectPaged::CloneCOW(uint64_t offset, uint64_t size, bool copy_na
 
     AutoLock a(&lock_);
 
-    VmObject* clone_parent = this;
-    uint64_t clone_parent_offset = offset;
-    uint64_t source_end;
-    if (parent_ && IS_PAGE_ALIGNED(offset) && !add_overflow(offset, size, &source_end) &&
-        source_end <= size_) {
-        bool has_local_pages = false;
-        page_list_.ForEveryPageInRange(
-            [&has_local_pages](const auto p, uint64_t off) {
-                has_local_pages = true;
-                return ZX_ERR_STOP;
-            },
-            offset, source_end);
-        uint64_t parent_offset;
-        if (!has_local_pages && !add_overflow(parent_offset_, offset, &parent_offset)) {
-            clone_parent = parent_.get();
-            clone_parent_offset = parent_offset;
-            vmo->parent_ = parent_;
-        }
-    }
+    // The clone hangs off |this|, as it did before the pager port. Upstream lets a pager-backed
+    // clone (its private pager copy, at least on write) skip ancestors with nothing of their own
+    // in the range, but only in its hidden tree of pages; the clone stays |this|'s child. This
+    // tree has no such tree, and moving the clone itself would leave |this| without the child,
+    // so it does not skip any.
 
     // add the new VMO as a child before we do anything, since its
     // dtor expects to find it in its parent's child list
-    clone_parent->AddChildLocked(vmo.get());
+    AddChildLocked(vmo.get());
 
     // check that we're not uncached in some way
     if (cache_policy_ != ARCH_MMU_FLAG_CACHED) {
@@ -963,14 +948,17 @@ zx_status_t VmObjectPaged::CloneCOW(uint64_t offset, uint64_t size, bool copy_na
     }
 
     // set the offset with the parent
-    // Use the selected parent offset for empty clone ranges.
-    status = vmo->SetParentOffsetLocked(clone_parent_offset);
+    status = vmo->SetParentOffsetLocked(offset);
     if (status != ZX_OK)
         return status;
 
-    // The clone may source pages from the parent across its whole range until
-    // the parent is shrunk out from under it (see OnParentResizeLocked).
+    // The clone may source pages from the parent across this window until the parent is shrunk
+    // out from under it (see OnParentResizeLocked). A pager-backed clone sees no more of |this|
+    // than |this| shows, as upstream has it; an anonymous one keeps its whole range, as before.
     vmo->parent_limit_ = size;
+    if (is_pager_backed()) {
+        vmo->parent_limit_ = offset >= size_ ? 0 : fbl::min(size, size_ - offset);
+    }
 
     if (copy_name)
         vmo->name_ = name_;
