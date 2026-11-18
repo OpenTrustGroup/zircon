@@ -220,6 +220,7 @@ zx_status_t sys_vmar_protect(zx_handle_t vmar_handle, uintptr_t addr, size_t len
 
 zx_status_t sys_vmar_op_range(zx_handle_t vmar_handle, uint32_t op, uintptr_t addr, size_t len,
                               user_inout_ptr<void> buffer, size_t buffer_size) {
+#if WITH_USER_PAGER
     if (buffer || buffer_size) {
         return ZX_ERR_INVALID_ARGS;
     }
@@ -232,4 +233,10 @@ zx_status_t sys_vmar_op_range(zx_handle_t vmar_handle, uint32_t op, uintptr_t ad
         return status;
 
     return vmar->RangeOp(addr, len, op);
+#else
+    // This call came with the pager port, and in this tree its operations only check their
+    // arguments, with the pager or without. Answer as a kernel without the call would, rather
+    // than succeed.
+    return ZX_ERR_NOT_SUPPORTED;
+#endif
 }

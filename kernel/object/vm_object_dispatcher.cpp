@@ -211,13 +211,17 @@ zx_status_t VmObjectDispatcher::RangeOp(uint32_t op, uint64_t offset, uint64_t s
             auto status = vmo_->CommitRange(offset, size, nullptr);
             return status;
         }
+#if WITH_USER_PAGER
         // Support pager hint opcodes needed by pager tests.
+        // The eviction hints only steer the page queues, which serve the user pager. Without it
+        // they are unknown opcodes, as they were before the pager came.
         case ZX_VMO_OP_ALWAYS_NEED: {
             return vmo_->HintRange(offset, size, VmObject::EvictionHint::AlwaysNeed);
         }
         case ZX_VMO_OP_DONT_NEED: {
             return vmo_->HintRange(offset, size, VmObject::EvictionHint::DontNeed);
         }
+#endif
         case ZX_VMO_OP_DECOMMIT: {
             // TODO: handle partial decommits
             auto status = vmo_->DecommitRange(offset, size, nullptr);
