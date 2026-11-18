@@ -20,9 +20,10 @@ MODULE_SRCS := \
 
 ifneq (true,$(call TOBOOL,$(WITH_USER_PAGER)))
 # The zx_pager_* syscalls answer ZX_ERR_NOT_SUPPORTED when the kernel is built
-# without the user pager, so the pager cases have nothing to exercise.
+# without the user pager, so the pager cases have nothing to exercise. Neither
+# do the zx_vmar_op_range cases, as that call answers the same.
 MODULE_SRCS := \
-    $(filter-out $(LOCAL_DIR)/pager/%,$(MODULE_SRCS))
+    $(filter-out $(LOCAL_DIR)/pager/% $(LOCAL_DIR)/vmar/vmar-op-range.cpp,$(MODULE_SRCS))
 endif
 
 MODULE_NAME := core-tests

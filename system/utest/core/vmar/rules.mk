@@ -13,6 +13,13 @@ MODULE_USERTEST_GROUP := core
 MODULE_SRCS += \
     $(LOCAL_DIR)/vmar.cpp
 
+# zx_vmar_op_range answers ZX_ERR_NOT_SUPPORTED without the user pager, so its
+# cases have nothing to exercise there.
+ifeq (true,$(call TOBOOL,$(WITH_USER_PAGER)))
+MODULE_SRCS += \
+    $(LOCAL_DIR)/vmar-op-range.cpp
+endif
+
 MODULE_NAME := vmar-test
 
 MODULE_LIBS := \

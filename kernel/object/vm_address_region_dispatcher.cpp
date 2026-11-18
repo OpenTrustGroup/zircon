@@ -218,7 +218,28 @@ zx_status_t VmAddressRegionDispatcher::RangeOp(vaddr_t base, size_t len, uint32_
         return ZX_ERR_INVALID_ARGS;
     }
 
-    return vmar_->RangeOp(base, len, op);
+    RangeOpType type;
+    switch (op) {
+        case ZX_VMAR_OP_COMMIT:
+            type = RangeOpType::Commit;
+            break;
+        case ZX_VMAR_OP_DECOMMIT:
+            type = RangeOpType::Decommit;
+            break;
+        case ZX_VMAR_OP_MAP_RANGE:
+            type = RangeOpType::MapRange;
+            break;
+        case ZX_VMAR_OP_DONT_NEED:
+            type = RangeOpType::DontNeed;
+            break;
+        case ZX_VMAR_OP_ALWAYS_NEED:
+            type = RangeOpType::AlwaysNeed;
+            break;
+        default:
+            return ZX_ERR_INVALID_ARGS;
+    }
+
+    return vmar_->RangeOp(type, base, len);
 }
 
 zx_status_t VmAddressRegionDispatcher::Unmap(vaddr_t base, size_t len) {

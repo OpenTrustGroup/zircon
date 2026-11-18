@@ -624,3 +624,17 @@ uintptr_t VmAspace::vdso_code_address() const {
     return vdso_code_mapping_ ? vdso_code_mapping_->base() : 0;
 }
 #endif
+
+bool VmAspace::IntersectsVdsoCode(vaddr_t base, size_t size) const {
+#if WITH_LIB_VDSO
+    DEBUG_ASSERT(is_mutex_held(&lock_));
+    if (!vdso_code_mapping_) {
+        return false;
+    }
+    const vaddr_t code_base = vdso_code_mapping_->base();
+    const vaddr_t code_end = code_base + vdso_code_mapping_->size();
+    return base < code_end && code_base < base + size;
+#else
+    return false;
+#endif
+}

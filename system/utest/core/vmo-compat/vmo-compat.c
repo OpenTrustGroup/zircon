@@ -156,7 +156,7 @@ static bool protect_write_keeps_shared_pages(void) {
 
 // The eviction hints and zx_vmar_op_range serve the user pager. Without it the hints are
 // unknown VMO opcodes, as before the pager came, and zx_vmar_op_range is not supported. With
-// the pager zx_vmar_op_range is left alone: its operations are stubs here either way.
+// the pager zx_vmar_op_range is left to vmar_op_range_tests.
 static bool pager_only_ops(void) {
     BEGIN_TEST;
 

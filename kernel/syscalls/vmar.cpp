@@ -228,15 +228,22 @@ zx_status_t sys_vmar_op_range(zx_handle_t vmar_handle, uint32_t op, uintptr_t ad
     auto up = ProcessDispatcher::GetCurrent();
 
     fbl::RefPtr<VmAddressRegionDispatcher> vmar;
-    zx_status_t status = up->GetDispatcher(vmar_handle, &vmar);
+    zx_rights_t vmar_rights;
+    zx_status_t status = up->GetDispatcherAndRights(vmar_handle, &vmar, &vmar_rights);
     if (status != ZX_OK)
         return status;
 
+    // A commit or decommit writes to the VMOs behind the mappings, so it needs a handle that may
+    // write, as zx_vmar_protect does to add write permission. Upstream leaves this as a TODO.
+    if ((op == ZX_VMAR_OP_COMMIT || op == ZX_VMAR_OP_DECOMMIT) &&
+        !(vmar_rights & ZX_RIGHT_WRITE)) {
+        return ZX_ERR_ACCESS_DENIED;
+    }
+
     return vmar->RangeOp(addr, len, op);
 #else
-    // This call came with the pager port, and in this tree its operations only check their
-    // arguments, with the pager or without. Answer as a kernel without the call would, rather
-    // than succeed.
+    // This call came with the pager port. Without the pager the kernel is meant to behave as it
+    // did before the port, so answer as a kernel without the call would.
     return ZX_ERR_NOT_SUPPORTED;
 #endif
 }

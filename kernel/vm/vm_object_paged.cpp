@@ -1538,6 +1538,10 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
                 return ZX_OK;
             }
 
+            if ((pf_flags & VMM_PF_FLAG_NO_FORK) && (pf_flags & VMM_PF_FLAG_FAULT_MASK) == 0) {
+                return ZX_ERR_NOT_FOUND;
+            }
+
             // if we're write faulting, we need to clone it and return the new page
             paddr_t pa_clone;
             vm_page_t* p_clone = nullptr;

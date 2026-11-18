@@ -148,6 +148,10 @@ public:
     uintptr_t vdso_code_address() const;
 #endif
 
+    // Returns whether [base, base + size) overlaps the vDSO code mapping. The aspace lock must be
+    // held.
+    bool IntersectsVdsoCode(vaddr_t base, size_t size) const;
+
     // [2018 shim] Upstream resolves a captured user-copy fault via SoftFault; the
     // 2018 kernel resolves faults inline, so this simply forwards to the software
     // page-fault path. Provided so upstream callers (e.g. QueryDirtyRanges) build.

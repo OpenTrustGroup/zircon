@@ -274,7 +274,16 @@ enum { ZX_VMO_OP_ALWAYS_NEED = 10u, ZX_VMO_OP_DONT_NEED = 11u };
 #define ZX_VM_FLAG_MAP_RANGE          (1u << 10)
 #define ZX_VM_FLAG_MAP_CONTIGUOUS     (1u << 11)
 enum { ZX_VM_PERM_READ = ZX_VM_FLAG_PERM_READ, ZX_VM_PERM_WRITE = ZX_VM_FLAG_PERM_WRITE, ZX_VM_SPECIFIC = ZX_VM_FLAG_SPECIFIC, ZX_VM_CAN_MAP_SPECIFIC = ZX_VM_FLAG_CAN_MAP_SPECIFIC, ZX_VM_CAN_MAP_READ = ZX_VM_FLAG_CAN_MAP_READ, ZX_VM_CAN_MAP_WRITE = ZX_VM_FLAG_CAN_MAP_WRITE };
-enum { ZX_VMAR_OP_COMMIT = 1u, ZX_VMAR_OP_DONT_NEED = 4u, ZX_VMAR_OP_ALWAYS_NEED = 5u };
+// VMAR opcodes, with upstream's values. Upstream keeps them equal to the matching VMO opcodes;
+// the VMO hint opcodes here do not match upstream's yet.
+// TODO(OT-308): decide whether ZX_VMO_OP_ALWAYS_NEED and ZX_VMO_OP_DONT_NEED move to 13 and 12.
+enum {
+    ZX_VMAR_OP_COMMIT = 1u,
+    ZX_VMAR_OP_DECOMMIT = 2u,
+    ZX_VMAR_OP_MAP_RANGE = 3u,
+    ZX_VMAR_OP_DONT_NEED = 12u,
+    ZX_VMAR_OP_ALWAYS_NEED = 13u,
+};
 
 // clock ids
 #define ZX_CLOCK_MONOTONIC        (0u)

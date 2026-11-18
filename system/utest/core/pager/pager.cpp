@@ -3503,8 +3503,13 @@ TEST(Pager, OpCommitNestedVmar) {
   ASSERT_TRUE(pager.SupplyPages(vmo1, 1, 1));
   ASSERT_TRUE(pager.SupplyPages(vmo2, 1, 1));
 
-  TestThread t1([&vmar, base_addr, kVmoSize]() -> bool {
-    return vmar.op_range(ZX_VMAR_OP_COMMIT, base_addr, 2 * kVmoSize, nullptr, 0) == ZX_OK;
+  // Upstream later refuses a commit through a parent VMAR on a mapping inside a child VMAR, as
+  // this tree does, so commit through each sub-VMAR instead.
+  ASSERT_EQ(ZX_ERR_INVALID_ARGS,
+            vmar.op_range(ZX_VMAR_OP_COMMIT, base_addr, 2 * kVmoSize, nullptr, 0));
+  TestThread t1([&sub_vmar1, &sub_vmar2, base_addr1, base_addr2, kVmoSize]() -> bool {
+    return sub_vmar1.op_range(ZX_VMAR_OP_COMMIT, base_addr1, kVmoSize, nullptr, 0) == ZX_OK &&
+           sub_vmar2.op_range(ZX_VMAR_OP_COMMIT, base_addr2, kVmoSize, nullptr, 0) == ZX_OK;
   });
   ASSERT_TRUE(t1.Start());
 
@@ -3520,8 +3525,10 @@ TEST(Pager, OpCommitNestedVmar) {
 
   ASSERT_TRUE(t1.Wait());
 
-  // Can't commit with gaps in the VMAR.
-  ASSERT_EQ(ZX_ERR_BAD_STATE, vmar.op_range(ZX_VMAR_OP_COMMIT, base_addr, kVmarSize, nullptr, 0));
+  // Can't commit with gaps in the VMAR. Through the parent the first mapping is already refused
+  // for being in a sub-VMAR, before the gap is reached.
+  ASSERT_EQ(ZX_ERR_INVALID_ARGS,
+            vmar.op_range(ZX_VMAR_OP_COMMIT, base_addr, kVmarSize, nullptr, 0));
 }
 
 // Tests that OP_COMMIT works as expected via zx_vmar_op_range() with mapped clones.

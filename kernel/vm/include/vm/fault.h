@@ -19,6 +19,10 @@ const uint VMM_PF_FLAG_NOT_PRESENT = (1u << 4);
 const uint VMM_PF_FLAG_HW_FAULT = (1u << 5); // hardware is requesting a fault
 const uint VMM_PF_FLAG_SW_FAULT = (1u << 6); // software fault
 const uint VMM_PF_FLAG_FAULT_MASK = (VMM_PF_FLAG_HW_FAULT | VMM_PF_FLAG_SW_FAULT);
+// Kernel internal: a write that is not a fault must not copy a parent's page into a clone, as
+// upstream never allocates without a fault. Without it the 2018 clone path copies the page on any
+// write, which mapping a clone with ZX_VM_FLAG_MAP_RANGE has always relied on.
+const uint VMM_PF_FLAG_NO_FORK = (1u << 7);
 
 // convenience routine for convering page fault flags to a string
 static const char* vmm_pf_flags_to_string(uint pf_flags, char str[5]) {

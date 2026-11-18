@@ -18,6 +18,9 @@
 #include <zircon/thread_annotations.h>
 #include <zircon/types.h>
 
+// The operations zx_vmar_op_range can run over a range of mappings.
+enum class RangeOpType { Commit, Decommit, MapRange, DontNeed, AlwaysNeed };
+
 // Creation flags for VmAddressRegion and VmMappings
 
 // When randomly allocating subregions, reduce sprawl by placing allocations
@@ -231,8 +234,8 @@ public:
     // Protect() will fail.
     virtual zx_status_t Protect(vaddr_t base, size_t size, uint new_arch_mmu_flags);
 
-    // Run a range operation through mappings in this VMAR.
-    virtual zx_status_t RangeOp(vaddr_t base, size_t size, uint32_t op);
+    // Apply |op| to every mapping in the range, which must be covered by mappings with no gap.
+    virtual zx_status_t RangeOp(RangeOpType op, vaddr_t base, size_t len);
 
     const char* name() const { return name_; }
     bool is_mapping() const override { return false; }
@@ -275,8 +278,8 @@ private:
     // Version of FindRegion() that does not acquire the aspace lock
     fbl::RefPtr<VmAddressRegionOrMapping> FindRegionLocked(vaddr_t addr);
 
-    // Version of RangeOp() that does not acquire the aspace lock.
-    zx_status_t RangeOpLocked(vaddr_t base, size_t size, uint32_t op);
+    // Returns the mapping that contains |va|, looking through nested regions, or null.
+    fbl::RefPtr<VmMapping> FindMappingLocked(vaddr_t va);
 
     // Version of Destroy() that does not acquire the aspace lock
     zx_status_t DestroyLocked() override;
@@ -366,7 +369,7 @@ public:
         return ZX_ERR_BAD_STATE;
     }
 
-    zx_status_t RangeOp(vaddr_t base, size_t size, uint32_t op) override {
+    zx_status_t RangeOp(RangeOpType op, vaddr_t base, size_t len) override {
         return ZX_ERR_BAD_STATE;
     }
 
@@ -424,11 +427,11 @@ public:
     // offset modification and locking.
     zx_status_t DecommitRange(size_t offset, size_t len, size_t* decommitted);
 
-    // Map in pages from the underlying vm object, optionally committing pages as it goes
-    zx_status_t MapRange(size_t offset, size_t len, bool commit);
-
-    // Run a VMO range operation through this mapping.
-    zx_status_t RangeOp(vaddr_t base, size_t size, uint32_t op);
+    // Map in pages from the underlying vm object, optionally committing pages as it goes.
+    // |ignore_existing| is for range operations: pages already mapped are left as they are instead
+    // of failing, and without |commit| a clone maps only its own pages rather than copying its
+    // parent's, as upstream's MapRange does.
+    zx_status_t MapRange(size_t offset, size_t len, bool commit, bool ignore_existing = false);
 
     // Unmap a subset of the region of memory in the containing address space,
     // returning it to the parent region to allocate.  If all of the memory is unmapped,

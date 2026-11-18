@@ -9,6 +9,7 @@
 #include "vm_priv.h"
 #include <assert.h>
 #include <err.h>
+#include <fbl/algorithm.h>
 #include <fbl/alloc_checker.h>
 #include <fbl/auto_lock.h>
 #include <inttypes.h>
@@ -765,68 +766,144 @@ zx_status_t VmAddressRegion::Protect(vaddr_t base, size_t size, uint new_arch_mm
     return ZX_OK;
 }
 
-zx_status_t VmAddressRegion::RangeOp(vaddr_t base, size_t size, uint32_t op) {
+// Adapted from upstream (F7) VmAddressRegion::RangeOp. The 2018 tree has no mapping enumerator
+// that can be paused, so each step looks up the mapping covering the next address afresh, through
+// any nested regions, and the aspace lock is dropped around the VMO work, which can block on a
+// pager. Upstream also marks the aspace latency sensitive on ALWAYS_NEED; 2018 has no such state.
+zx_status_t VmAddressRegion::RangeOp(RangeOpType op, vaddr_t base, size_t len) {
     canary_.Assert();
 
-    size = ROUNDUP(size, PAGE_SIZE);
-    if (size == 0 || !IS_PAGE_ALIGNED(base)) {
+    len = ROUNDUP(len, PAGE_SIZE);
+    if (len == 0 || !IS_PAGE_ALIGNED(base)) {
         return ZX_ERR_INVALID_ARGS;
     }
 
-    AutoLock guard(aspace_->lock());
-    if (state_ != LifeCycleState::ALIVE) {
-        return ZX_ERR_BAD_STATE;
+    if (!is_in_range(base, len)) {
+        return ZX_ERR_OUT_OF_RANGE;
     }
 
-    if (!is_in_range(base, size)) {
-        return ZX_ERR_INVALID_ARGS;
-    }
+    const vaddr_t last_addr = base + len;
 
-    return RangeOpLocked(base, size, op);
-}
-
-zx_status_t VmAddressRegion::RangeOpLocked(vaddr_t base, size_t size, uint32_t op) {
-    DEBUG_ASSERT(is_mutex_held(aspace_->lock()));
-
-    if (subregions_.is_empty()) {
-        return ZX_ERR_BAD_STATE;
-    }
-
-    const vaddr_t end_addr = base + size;
-    const auto end = subregions_.lower_bound(end_addr);
-    auto begin = --subregions_.upper_bound(base);
-    if (!begin.IsValid() || begin->base() + begin->size() <= base) {
-        return ZX_ERR_BAD_STATE;
-    }
-
-    vaddr_t last_mapped = base;
-    for (auto itr = begin; itr != end; ++itr) {
-        if (itr->base() > last_mapped) {
+    // The checks to repeat whenever the lock is acquired.
+    auto validate = [this, base, len]() -> zx_status_t {
+        DEBUG_ASSERT(is_mutex_held(aspace_->lock()));
+        if (state_ != LifeCycleState::ALIVE) {
             return ZX_ERR_BAD_STATE;
         }
-        if (itr->base() + itr->size() > last_mapped) {
-            last_mapped = itr->base() + itr->size();
-        }
-    }
-    if (last_mapped < end_addr) {
-        return ZX_ERR_BAD_STATE;
-    }
 
-    for (auto itr = begin; itr != end; ++itr) {
-        const vaddr_t curr_end = itr->base() + itr->size();
-        const vaddr_t op_base = fbl::max(itr->base(), base);
-        const vaddr_t op_end = fbl::min(curr_end, end_addr);
-        const size_t op_size = op_end - op_base;
-
-        zx_status_t status = itr->is_mapping()
-            ? itr->as_vm_mapping()->RangeOp(op_base, op_size, op)
-            : itr->as_vm_address_region()->RangeOpLocked(op_base, op_size, op);
-        if (status != ZX_OK) {
-            return status;
+        // Don't allow any operations on the vDSO code mapping.
+        if (aspace_->IntersectsVdsoCode(base, len)) {
+            return ZX_ERR_ACCESS_DENIED;
         }
+        return ZX_OK;
+    };
+
+    vaddr_t expected = base;
+    while (expected < last_addr) {
+        fbl::RefPtr<VmMapping> mapping;
+        fbl::RefPtr<VmObject> vmo;
+        size_t mapping_offset;
+        uint64_t vmo_offset;
+        size_t size;
+        {
+            AutoLock guard(aspace_->lock());
+            zx_status_t status = validate();
+            if (status != ZX_OK) {
+                return status;
+            }
+
+            // The range has to be covered by mappings; a gap is an error.
+            mapping = FindMappingLocked(expected);
+            if (!mapping) {
+                return ZX_ERR_BAD_STATE;
+            }
+            // A commit or decommit writes to the VMO, a notional protect that adds write
+            // permission, which a VMAR may not do to a mapping inside a child VMAR. As upstream
+            // does, allow them only on this VMAR's own mappings.
+            if ((op == RangeOpType::Commit || op == RangeOpType::Decommit) &&
+                mapping->parent_ != this) {
+                return ZX_ERR_INVALID_ARGS;
+            }
+            mapping_offset = expected - mapping->base();
+            vmo_offset = mapping->object_offset() + mapping_offset;
+            size = fbl::min(last_addr - expected, mapping->size() - mapping_offset);
+            vmo = mapping->vmo();
+        }
+
+        zx_status_t result = ZX_OK;
+        switch (op) {
+            case RangeOpType::Commit:
+                if (!mapping->is_valid_mapping_flags(ARCH_MMU_FLAG_PERM_WRITE)) {
+                    result = ZX_ERR_ACCESS_DENIED;
+                } else {
+                    result = vmo->CommitRange(vmo_offset, size, nullptr);
+                    if (result == ZX_OK) {
+                        result = mapping->MapRange(mapping_offset, size, /*commit=*/false,
+                                                   /*ignore_existing=*/true);
+                    }
+                }
+                break;
+            case RangeOpType::Decommit:
+                // Decommit zeroes pages of the VMO, equivalent to writing to it, so the mapping
+                // has to be writable or able to be made writable.
+                if (!mapping->is_valid_mapping_flags(ARCH_MMU_FLAG_PERM_WRITE)) {
+                    result = ZX_ERR_ACCESS_DENIED;
+                } else if (vmo->is_cow_clone()) {
+                    // Decommitting a clone's page would expose its parent's content rather than
+                    // zeroes, so upstream refuses a VMO with a parent. The 2018 DecommitRange
+                    // allows it, which ZX_VMO_OP_DECOMMIT keeps; refuse it here as upstream does.
+                    result = ZX_ERR_NOT_SUPPORTED;
+                } else {
+                    result = vmo->DecommitRange(vmo_offset, size, nullptr);
+                }
+                break;
+            case RangeOpType::MapRange:
+                result = mapping->MapRange(mapping_offset, size, /*commit=*/false,
+                                           /*ignore_existing=*/true);
+                break;
+            case RangeOpType::AlwaysNeed:
+                result = vmo->HintRange(vmo_offset, size, VmObject::EvictionHint::AlwaysNeed);
+                if (result == ZX_OK) {
+                    result = mapping->MapRange(mapping_offset, size, /*commit=*/false,
+                                               /*ignore_existing=*/true);
+                }
+                break;
+            case RangeOpType::DontNeed:
+                result = vmo->HintRange(vmo_offset, size, VmObject::EvictionHint::DontNeed);
+                break;
+            default:
+                result = ZX_ERR_NOT_SUPPORTED;
+                break;
+        }
+
+        // Since the lock was dropped, validate again before going on.
+        {
+            AutoLock guard(aspace_->lock());
+            zx_status_t status = validate();
+            if (status != ZX_OK) {
+                return status;
+            }
+        }
+
+        if (result != ZX_OK) {
+            // TODO(fxbug.dev/46881): ZX_ERR_INTERNAL is not meaningful to userspace.
+            // For now, translate to ZX_ERR_NOT_FOUND.
+            return result == ZX_ERR_INTERNAL ? ZX_ERR_NOT_FOUND : result;
+        }
+        expected += size;
     }
 
     return ZX_OK;
+}
+
+fbl::RefPtr<VmMapping> VmAddressRegion::FindMappingLocked(vaddr_t va) {
+    DEBUG_ASSERT(is_mutex_held(aspace_->lock()));
+
+    fbl::RefPtr<VmAddressRegionOrMapping> region = FindRegionLocked(va);
+    while (region && !region->is_mapping()) {
+        region = region->as_vm_address_region()->FindRegionLocked(va);
+    }
+    return region ? region->as_vm_mapping() : nullptr;
 }
 
 zx_status_t VmAddressRegion::LinearRegionAllocatorLocked(size_t size, uint8_t align_pow2,

@@ -40,9 +40,10 @@ public:
         return zx_vmar_map(get(), vmar_offset, vmo_handle.get(), vmo_offset, len, flags, ptr);
     }
 
-    // Test-oriented compatibility for zx_vmar_op_range.
-    zx_status_t op_range(uint32_t op, uintptr_t address, size_t size, void* buffer,
-                         size_t buffer_size) const;
+    zx_status_t op_range(uint32_t op, uint64_t offset, uint64_t size, void* buffer,
+                         size_t buffer_size) const {
+        return zx_vmar_op_range(get(), op, offset, size, buffer, buffer_size);
+    }
 
     zx_status_t unmap(uintptr_t address, size_t len) const {
         return zx_vmar_unmap(get(), address, len);

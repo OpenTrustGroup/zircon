@@ -472,7 +472,7 @@ zx_status_t VmMappingCoalescer::Flush() {
 
 } // namespace
 
-zx_status_t VmMapping::MapRange(size_t offset, size_t len, bool commit) {
+zx_status_t VmMapping::MapRange(size_t offset, size_t len, bool commit, bool ignore_existing) {
     canary_.Assert();
 
     len = ROUNDUP(len, PAGE_SIZE);
@@ -497,6 +497,9 @@ zx_status_t VmMapping::MapRange(size_t offset, size_t len, bool commit) {
     uint pf_flags = VMM_PF_FLAG_WRITE;
     if (commit)
         pf_flags |= VMM_PF_FLAG_SW_FAULT;
+    // A range operation maps only what the VMO already has, as upstream's MapRange does.
+    if (ignore_existing)
+        pf_flags |= VMM_PF_FLAG_NO_FORK;
 
     // grab the lock for the vmo
     AutoLock al(object_->lock());
@@ -542,6 +545,15 @@ zx_status_t VmMapping::MapRange(size_t offset, size_t len, bool commit) {
         }
 
         vaddr_t va = base_ + o;
+        // The 2018 arch layer has no way to skip an existing entry while mapping, and fails the
+        // whole run instead, so leave a page that is already mapped out of the run.
+        if (ignore_existing) {
+            paddr_t existing_pa;
+            uint existing_flags;
+            if (aspace_->arch_aspace().Query(va, &existing_pa, &existing_flags) == ZX_OK) {
+                continue;
+            }
+        }
         LTRACEF_LEVEL(2, "mapping pa %#" PRIxPTR " to va %#" PRIxPTR "\n", pa, va);
         status = coalescer.Append(va, pa);
         if (status != ZX_OK) {
@@ -549,28 +561,6 @@ zx_status_t VmMapping::MapRange(size_t offset, size_t len, bool commit) {
         }
     }
     return coalescer.Flush();
-}
-
-zx_status_t VmMapping::RangeOp(vaddr_t base, size_t size, uint32_t op) {
-    canary_.Assert();
-
-    if (!IS_PAGE_ALIGNED(base)) {
-        return ZX_ERR_INVALID_ARGS;
-    }
-
-    size = ROUNDUP(size, PAGE_SIZE);
-    if (size == 0 || !is_in_range(base, size)) {
-        return ZX_ERR_INVALID_ARGS;
-    }
-
-    switch (op) {
-    case ZX_VMAR_OP_COMMIT:
-    case ZX_VMAR_OP_ALWAYS_NEED:
-    case ZX_VMAR_OP_DONT_NEED:
-        return ZX_OK;
-    default:
-        return ZX_ERR_INVALID_ARGS;
-    }
 }
 
 zx_status_t VmMapping::DecommitRange(size_t offset, size_t len,
