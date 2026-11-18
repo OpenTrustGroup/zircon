@@ -15,8 +15,16 @@ bool run_kernel_unittests() {
 
     static const char command_string[] = "kerneldebug ut all";
 
-    // Send the command via devmgr.
+    // Send the command via devmgr. Started as a boot autorun, this can run before devmgr has
+    // published dmctl, so wait for it to appear. It takes seconds even on an emulated arm64
+    // target; the limit is only there so that a system without dmctl fails instead of hanging.
+    // A directory watcher would need /dev/misc itself to exist already, which it may not yet.
+    const zx_time_t deadline = zx_deadline_after(ZX_SEC(300));
     int dmctl_fd = open("/dev/misc/dmctl", O_WRONLY);
+    while (dmctl_fd < 0 && zx_clock_get(ZX_CLOCK_MONOTONIC) < deadline) {
+        zx_nanosleep(zx_deadline_after(ZX_MSEC(10)));
+        dmctl_fd = open("/dev/misc/dmctl", O_WRONLY);
+    }
     ASSERT_GE(dmctl_fd, 0);
     dmctl_cmd_t cmd;
     ASSERT_LE(sizeof(command_string), sizeof(cmd.name));
