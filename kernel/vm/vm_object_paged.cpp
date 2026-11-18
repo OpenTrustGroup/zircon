@@ -276,7 +276,9 @@ zx_status_t VmObjectPaged::SupplyPages(uint64_t offset, uint64_t len, VmPageSpli
 
     fbl::AutoLock guard(&lock_);
 
-    ASSERT(page_source_);
+    if (zx_status_t status = CheckPageSourceLocked()) {
+        return status;
+    }
 
     if (!InRange(offset, len, size_)) {
         return ZX_ERR_OUT_OF_RANGE;
@@ -399,7 +401,9 @@ zx_status_t VmObjectPaged::DirtyPages(uint64_t offset, uint64_t len) {
 
     fbl::AutoLock guard(&lock_);
 
-    ASSERT(page_source_);
+    if (zx_status_t status = CheckPageSourceLocked()) {
+        return status;
+    }
 
     if (!InRange(offset, len, size_)) {
         return ZX_ERR_OUT_OF_RANGE;
@@ -630,6 +634,9 @@ zx_status_t VmObjectPaged::EnumerateDirtyRanges(uint64_t offset, uint64_t len,
     canary_.Assert();
     fbl::AutoLock guard(&lock_);
 
+    if (zx_status_t status = CheckPageSourceLocked()) {
+        return status;
+    }
     if (!InRange(offset, len, size_)) {
         return ZX_ERR_OUT_OF_RANGE;
     }
@@ -772,7 +779,9 @@ zx_status_t VmObjectPaged::WritebackBegin(uint64_t offset, uint64_t len) {
 
     fbl::AutoLock guard(&lock_);
 
-    ASSERT(page_source_);
+    if (zx_status_t status = CheckPageSourceLocked()) {
+        return status;
+    }
 
     if (!InRange(offset, len, size_)) {
         return ZX_ERR_OUT_OF_RANGE;
@@ -818,7 +827,9 @@ zx_status_t VmObjectPaged::WritebackEnd(uint64_t offset, uint64_t len) {
 
     fbl::AutoLock guard(&lock_);
 
-    ASSERT(page_source_);
+    if (zx_status_t status = CheckPageSourceLocked()) {
+        return status;
+    }
 
     if (!InRange(offset, len, size_)) {
         return ZX_ERR_OUT_OF_RANGE;

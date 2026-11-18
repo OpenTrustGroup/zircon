@@ -321,4 +321,30 @@ TEST(PagerLocal, AlwaysNeedIsBestEffort) {
   ASSERT_OK(anon.op_range(ZX_VMO_OP_ALWAYS_NEED, 0, zx_system_get_page_size(), nullptr, 0));
 }
 
+// Tests that the pager cannot supply, dirty or write back the pages of a VMO it has detached.
+// Each used to hit an always-on ASSERT in the kernel once the detach had cleared the page source.
+TEST(PagerLocal, OpsAfterDetachFail) {
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, ZX_VMO_TRAP_DIRTY, &vmo));
+  ASSERT_TRUE(pager.DetachVmo(vmo));
+
+  const uint64_t len = zx_system_get_page_size();
+  zx::vmo aux;
+  ASSERT_OK(zx::vmo::create(len, 0, &aux));
+  ASSERT_EQ(ZX_ERR_BAD_STATE, pager.pager().supply_pages(vmo->vmo(), 0, len, aux, 0));
+  ASSERT_EQ(ZX_ERR_BAD_STATE, pager.pager().op_range(ZX_PAGER_OP_DIRTY, vmo->vmo(), 0, len, 0));
+  ASSERT_EQ(ZX_ERR_BAD_STATE,
+            pager.pager().op_range(ZX_PAGER_OP_WRITEBACK_BEGIN, vmo->vmo(), 0, len, 0));
+  ASSERT_EQ(ZX_ERR_BAD_STATE,
+            pager.pager().op_range(ZX_PAGER_OP_WRITEBACK_END, vmo->vmo(), 0, len, 0));
+  zx_vmo_dirty_range_t range;
+  uint64_t num_ranges = 0;
+  ASSERT_EQ(ZX_ERR_BAD_STATE,
+            zx_pager_query_dirty_ranges(pager.pager().get(), vmo->vmo().get(), 0, len, &range,
+                                        sizeof(range), &num_ranges, nullptr));
+}
+
 }  // namespace pager_tests

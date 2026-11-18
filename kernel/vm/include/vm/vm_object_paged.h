@@ -240,6 +240,13 @@ private:
     // safe under lock_.
     fbl::RefPtr<PageSource> GetRootPageSourceLocked() const TA_REQ(lock_);
 
+    // The pager operations act on the page source, and a detached VMO has none left: this tree
+    // clears page_source_ on detach, where upstream keeps a detached source around. Returns
+    // ZX_ERR_BAD_STATE then, for the operation to fail with.
+    zx_status_t CheckPageSourceLocked() const TA_REQ(lock_) {
+        return page_source_ ? ZX_OK : ZX_ERR_BAD_STATE;
+    }
+
     // members
     uint64_t size_ TA_GUARDED(lock_) = 0;
     uint64_t parent_offset_ TA_GUARDED(lock_) = 0;
