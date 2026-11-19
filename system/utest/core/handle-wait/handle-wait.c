@@ -4,6 +4,7 @@
 
 #include <assert.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +13,8 @@
 #include <unistd.h>
 
 #include <zircon/syscalls.h>
+#include <zircon/syscalls/object.h>
+#include <zircon/threads.h>
 #include <unittest/unittest.h>
 
 #include <zircon/compiler.h>
@@ -25,6 +28,7 @@ enum message {
     MSG_WAIT_EVENT,
     MSG_WAIT_EVENT_SIGNALED,
     MSG_WAIT_EVENT_CANCELLED,
+    MSG_WAIT_EVENT_LATE,
     MSG_PING,
     MSG_PONG,
     MSG_READ_CANCELLED,
@@ -35,6 +39,7 @@ enum wait_result {
     WAIT_SIGNALED,
     WAIT_CLOSED,
     WAIT_CANCELLED,
+    WAIT_LATE,
 };
 
 typedef struct thread_data {
@@ -55,6 +60,9 @@ static zx_handle_t thread1_channel[2];
 static zx_handle_t thread2_channel[2];
 
 static zx_handle_t event_handle;
+
+// Set while a worker thread waits on |event_handle|; see wait_thread_blocked_in_wait_event.
+static atomic_int in_wait_event;
 
 // Wait until |handle| is readable or peer is closed (or wait is cancelled).
 
@@ -86,10 +94,34 @@ static bool wait_signaled(zx_handle_t handle, enum wait_result* result) {
         *result = WAIT_CANCELLED;
         return true;
     }
+    // The handle was closed before the wait began; see handle_wait_test.
+    if (status == ZX_ERR_BAD_HANDLE) {
+        *result = WAIT_LATE;
+        return true;
+    }
     ASSERT_GE(status, 0, "handle wait one failed");
     ASSERT_NE(pending & ZX_EVENT_SIGNALED, 0u,
               "unexpected return in wait_signaled");
     *result = WAIT_SIGNALED;
+    return true;
+}
+
+// Wait for |thread| to be blocked inside the wait on |event_handle|.
+// We wait forever and let Unittest's watchdog handle errors.
+// N.B. This tree reports any blocked thread as ZX_THREAD_STATE_BLOCKED, so |in_wait_event| is
+// what ties the blocked state to that wait. A thread caught blocked on something else just before
+// the wait, a kernel lock for instance, can still reach it late; handle_wait_test retries then.
+static bool wait_thread_blocked_in_wait_event(zx_handle_t thread) {
+    while (true) {
+        if (atomic_load(&in_wait_event)) {
+            zx_info_thread_t info;
+            ASSERT_EQ(zx_object_get_info(thread, ZX_INFO_THREAD, &info, sizeof(info), NULL, NULL),
+                      ZX_OK, "");
+            if (info.state == ZX_THREAD_STATE_BLOCKED)
+                break;
+        }
+        zx_nanosleep(zx_deadline_after(ZX_USEC(100)));
+    }
     return true;
 }
 
@@ -151,13 +183,18 @@ static bool msg_loop(zx_handle_t channel) {
             send_msg(channel, MSG_PONG);
             break;
         case MSG_WAIT_EVENT:
+            atomic_store(&in_wait_event, 1);
             ASSERT_TRUE(wait_signaled(event_handle, &result), "Error during wait signal call");
+            atomic_store(&in_wait_event, 0);
             switch (result) {
             case WAIT_SIGNALED:
                 send_msg(channel, MSG_WAIT_EVENT_SIGNALED);
                 break;
             case WAIT_CANCELLED:
                 send_msg(channel, MSG_WAIT_EVENT_CANCELLED);
+                break;
+            case WAIT_LATE:
+                send_msg(channel, MSG_WAIT_EVENT_LATE);
                 break;
             default:
                 ASSERT_TRUE(false, "Invalid wait signal");
@@ -222,17 +259,28 @@ bool handle_wait_test(void) {
 
     // Verify thread 1 is woken up when we close the handle it's waiting on
     // when there exists a duplicate of the handle.
-    // N.B. We're assuming thread 1 is waiting on event_handle at this point.
-    // TODO(vtl): This is a flaky assumption, though the following sleep should help.
-    zx_nanosleep(zx_deadline_after(ZX_MSEC(20)));
-
+    // But first make sure the thread is waiting on |event_handle| before we
+    // close it. If it still reaches the wait only after the close, it says so,
+    // and the round is repeated with a new event, a bounded number of times.
     zx_handle_t event_handle_dup = ZX_HANDLE_INVALID;
-    zx_status_t status = zx_handle_duplicate(event_handle, ZX_RIGHT_SAME_RIGHTS, &event_handle_dup);
-    ASSERT_EQ(status, ZX_OK, "");
-    ASSERT_NE(event_handle_dup, ZX_HANDLE_INVALID, "handle duplication failed");
-    ASSERT_EQ(zx_handle_close(event_handle), ZX_OK, "handle close failed");
+    for (int round = 0; round < 100; ++round) {
+        ASSERT_TRUE(wait_thread_blocked_in_wait_event(thrd_get_zx_handle(thread1)), "");
 
-    ASSERT_TRUE(recv_msg(thread1_channel[0], &msg), "Error while receiving msg");
+        zx_status_t status =
+            zx_handle_duplicate(event_handle, ZX_RIGHT_SAME_RIGHTS, &event_handle_dup);
+        ASSERT_EQ(status, ZX_OK, "");
+        ASSERT_NE(event_handle_dup, ZX_HANDLE_INVALID, "handle duplication failed");
+        ASSERT_EQ(zx_handle_close(event_handle), ZX_OK, "handle close failed");
+
+        ASSERT_TRUE(recv_msg(thread1_channel[0], &msg), "Error while receiving msg");
+        if (msg != MSG_WAIT_EVENT_LATE) {
+            break;
+        }
+        unittest_printf("thread 1 reached the wait late, trying again\n");
+        ASSERT_EQ(zx_handle_close(event_handle_dup), ZX_OK, "handle close failed");
+        ASSERT_EQ(zx_event_create(0u, &event_handle), ZX_OK, "event creation failed");
+        send_msg(thread1_channel[0], MSG_WAIT_EVENT);
+    }
     ASSERT_EQ(msg, (enum message)MSG_WAIT_EVENT_CANCELLED,
               "unexpected reply from thread1 (wait for event)");
 
