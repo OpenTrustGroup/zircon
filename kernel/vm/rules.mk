@@ -49,6 +49,7 @@ MODULE_SRCS += \
     $(LOCAL_DIR)/evictor.cpp \
     $(LOCAL_DIR)/page_queues.cpp \
     $(LOCAL_DIR)/scanner.cpp \
+    $(LOCAL_DIR)/unittests/test_helper.cpp \
 
 else
 

@@ -22,6 +22,8 @@
 #include <vm/page_queues.h>
 #include <vm/pmm.h>
 #include <vm/scanner.h>
+
+#include "unittests/test_helper.h"
 #endif
 
 static const uint kArchRwFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
@@ -1125,6 +1127,79 @@ static bool vmo_zero_fork_queue_test() {
 
     END_TEST;
 }
+
+// Tests that destroying a detached pager-backed VMO closes its page source, as upstream's
+// destructor does. Without that, the source of a detached VMO outlived it unclosed, and the pager's
+// proxy with it; here ~PageSource asserts that it was closed.
+static bool vmo_detach_closes_source_test() {
+    BEGIN_TEST;
+    AutoVmScannerDisable scanner_disable;
+
+    vm_page_t* page;
+    fbl::RefPtr<VmObjectPaged> vmo;
+    ASSERT_EQ(ZX_OK, vm_unittest::make_committed_pager_vmo(1, false, false, &page, &vmo),
+              "creating a pager-backed vmo\n");
+    vmo->DetachSource();
+    EXPECT_EQ(0u, vmo->AllocatedPages(), "a detach frees the pages\n");
+    vmo.reset();
+
+    END_TEST;
+}
+
+// Tests that a lookup through the kernel marks a pager-backed page accessed, as upstream's
+// UpdateOnAccessLocked does, so that a page the kernel keeps reading does not age out of the
+// page queues and get evicted while in use. A hardware fault is left to the page table
+// accessed bits, and a clone's lookup marks the page in the parent that owns it. A DontNeed
+// hint puts the pages in the queue the evictor drains first, and marking a page accessed takes
+// it out again, as upstream's evictor_dont_need_pager_backed_test relies on.
+static bool vmo_lookup_marks_accessed_test() {
+    BEGIN_TEST;
+    AutoVmScannerDisable scanner_disable;
+
+    static constexpr size_t kNumPages = 3;
+    vm_page_t* pages[kNumPages];
+    fbl::RefPtr<VmObjectPaged> vmo;
+    ASSERT_EQ(ZX_OK, vm_unittest::make_committed_pager_vmo(kNumPages, false, false, pages, &vmo),
+              "creating a pager-backed vmo\n");
+    fbl::RefPtr<VmObject> clone;
+    ASSERT_EQ(ZX_OK, vmo->CloneCOW(0, kNumPages * PAGE_SIZE, false, &clone), "cloning\n");
+
+    ASSERT_EQ(ZX_OK, vmo->HintRange(0, kNumPages * PAGE_SIZE, VmObject::EvictionHint::DontNeed),
+              "hinting DontNeed\n");
+    for (size_t i = 0; i < kNumPages; i++) {
+        ASSERT_TRUE(pmm_page_queues().DebugPageIsPagerBackedDontNeed(pages[i]),
+                    "page in the DontNeed queue\n");
+    }
+
+    // Page 0: read through the VMO, as zx_vmo_read does.
+    uint8_t data;
+    EXPECT_EQ(ZX_OK, vmo->Read(&data, 0, sizeof(data)), "reading page 0\n");
+    // Page 1: a hardware fault, as a mapping would take.
+    {
+        fbl::AutoLock guard(vmo->lock());
+        vm_page_t* page = nullptr;
+        EXPECT_EQ(ZX_OK, vmo->GetPageLocked(PAGE_SIZE, VMM_PF_FLAG_HW_FAULT,
+                                            DirtyTrackingAction::None, nullptr, nullptr, &page,
+                                            nullptr),
+                  "hardware fault on page 1\n");
+        EXPECT_EQ(pages[1], page, "page 1 found\n");
+    }
+    // Page 2: read through the clone, which finds the page in the parent.
+    EXPECT_EQ(ZX_OK, clone->Read(&data, 2 * PAGE_SIZE, sizeof(data)), "reading page 2\n");
+
+    size_t queue = 0;
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBackedDontNeed(pages[0]),
+                 "a read takes the page out of DontNeed\n");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBacked(pages[0], &queue),
+                "a read page is pager-backed\n");
+    EXPECT_LT(queue, PageQueues::kNumActiveQueues, "a read page is active\n");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBackedDontNeed(pages[1]),
+                "a hardware fault leaves the page in DontNeed\n");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBackedDontNeed(pages[2]),
+                 "a read through the clone takes the parent's page out of DontNeed\n");
+
+    END_TEST;
+}
 #endif  // WITH_USER_PAGER
 
 // TODO(ZX-1431): The ARM code's error codes are always ZX_ERR_INTERNAL, so
@@ -1242,6 +1317,8 @@ VM_UNITTEST(vmo_lookup_missing_page_index_test)
 VM_UNITTEST(vmo_zero_scan_test)
 #if WITH_USER_PAGER
 VM_UNITTEST(vmo_zero_fork_queue_test)
+VM_UNITTEST(vmo_detach_closes_source_test)
+VM_UNITTEST(vmo_lookup_marks_accessed_test)
 #endif
 VM_UNITTEST(arch_noncontiguous_map)
 // Uncomment for debugging

@@ -74,9 +74,10 @@ constexpr size_t kEvictionMarginPercent = 25;
 // instead. The alternative at this point is killing a job, so pages are taken
 // from the newest queues as well as the oldest rather than from the oldest
 // alone. The active queues are still left alone, but they hold only pages
-// supplied or hinted within the last couple of aging intervals: this tree does
-// not see accesses yet (TODO(OT-241)), so a page in use ages out like any other
-// and can be evicted here, to be faulted back in from the pager.
+// supplied, hinted or looked up through the kernel within the last couple of
+// aging intervals. An access through a mapping is not seen, so a page used only
+// through a mapping ages out like any other and can be evicted here, to be
+// faulted back in from the pager. TODO(OT-241): harvest the accessed bits.
 //
 // This runs inline on the OOM thread and waits without a deadline for any
 // eviction already in flight, so a console "scanner reclaim_all" can delay the

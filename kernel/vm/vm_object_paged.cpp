@@ -1543,6 +1543,28 @@ zx_status_t VmObjectPaged::CreateFromROData(const void* data, size_t size, fbl::
     return ZX_OK;
 }
 
+void VmObjectPaged::UpdateOnAccessLocked(vm_page_t* page, uint pf_flags) {
+    // We only care about updating on access if we can evict pages.  We can skip if eviction isn't
+    // possible.
+    if (!is_source_preserving_page_content()) {
+        return;
+    }
+
+    // Don't make the page accessed for hardware faults. These accesses, if any actually end up
+    // happening, will be detected by the accessed bits in the page tables.
+    // For non hardware faults, the kernel might use the page directly through the physmap, which
+    // will not cause accessed information to be updated and so we consider it accessed at this
+    // point.
+    //
+    // TODO(OT-241): this tree does not harvest the accessed bits yet, so an access through a
+    // mapping goes unseen until it does.
+    if (pf_flags & VMM_PF_FLAG_HW_FAULT) {
+        return;
+    }
+
+    pmm_page_queues().MarkAccessed(page);
+}
+
 // Looks up the page at the requested offset, faulting it in if requested and necessary.  If
 // this VMO has a parent and the requested page isn't found, the parent will be searched.
 //
@@ -1591,6 +1613,13 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
                 p->flags = static_cast<uint8_t>(p->flags & ~VM_PAGE_PAGER_CLEANING);
             }
         }
+
+        // This is where upstream's LookupPagesLocked finds a page in this VMO, or, through the
+        // recursion below, in the parent that owns it, and marks it accessed. 2018's CacheOp()
+        // comes through here for every page it touches, and Lookup() for the parent pages it
+        // reaches, so they mark those too, where upstream's LookupLocked and
+        // LookupReadableLocked do not; that only makes the pages look newer to the evictor.
+        UpdateOnAccessLocked(p, pf_flags);
 
         if (page_out)
             *page_out = p;

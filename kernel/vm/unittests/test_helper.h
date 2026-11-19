@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT
+
+// Copyright 2020 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+#ifndef ZIRCON_KERNEL_VM_UNITTESTS_TEST_HELPER_H_
+#define ZIRCON_KERNEL_VM_UNITTESTS_TEST_HELPER_H_
+
+// The part of upstream's vm unit test helpers (zircon/kernel/vm/unittests/test_helper.h) that the
+// pager-backed VMO tests need. The rest of upstream's helpers have counterparts in
+// vm_unittest.cpp, which keeps this tree's tests in one file.
+
+#include <fbl/ref_ptr.h>
+#include <vm/page_source.h>
+#include <vm/vm_object_paged.h>
+
+namespace vm_unittest {
+
+// Stubbed page provider that is intended to be allowed to create a vmo that believes it is backed
+// by a user pager, but is incapable of actually providing pages.
+class StubPageProvider : public PageProvider {
+ public:
+  StubPageProvider(bool trap_dirty = false) : trap_dirty_(trap_dirty) {}
+  ~StubPageProvider() override = default;
+
+  const PageSourceProperties& properties() const override { return properties_; }
+
+ private:
+  bool GetPageSync(uint64_t offset, VmoDebugInfo vmo_debug_info, vm_page_t** const page_out,
+                   paddr_t* const pa_out) override {
+    return false;
+  }
+  void SendAsyncRequest(PageRequest* request) override { panic("Not implemented\n"); }
+  void ClearAsyncRequest(PageRequest* request) override { panic("Not implemented\n"); }
+  void SwapAsyncRequest(PageRequest* old, PageRequest* new_req) override {
+    panic("Not implemented\n");
+  }
+  bool DebugIsPageOk(vm_page_t* page, uint64_t offset) override { return true; }
+  void OnDetach() override {}
+  void OnClose() override {}
+  zx_status_t WaitOnEvent(Event* event) override { panic("Not implemented\n"); }
+  void Dump() override {}
+  bool SupportsPageRequestType(page_request_type type) const override {
+    if (type == page_request_type::READ) {
+      return true;
+    }
+    if (type == page_request_type::DIRTY) {
+      return trap_dirty_;
+    }
+    return false;
+  }
+
+  PageSourceProperties properties_{
+      .is_user_pager = true,
+      .is_preserving_page_content = true,
+      .is_providing_specific_physical_pages = false,
+      .is_handling_free = false,
+  };
+  const bool trap_dirty_ = false;
+};
+
+// Create a pager-backed VMO |out_vmo| with size equals |num_pages| pages, and commit all its pages.
+// |trap_dirty| controls whether modifications to pages must be trapped in order to generate DIRTY
+// page requests. |resizable| controls whether the created VMO is resizable.
+// Returns pointers to the pages committed in |out_pages|, so that tests can examine
+// their state. Allows tests to work with pager-backed VMOs without blocking on page faults.
+zx_status_t make_committed_pager_vmo(size_t num_pages, bool trap_dirty, bool resizable,
+                                     vm_page_t** out_pages, fbl::RefPtr<VmObjectPaged>* out_vmo);
+
+// Same as make_committed_pager_vmo but does not commit any pages in the VMO.
+zx_status_t make_uncommitted_pager_vmo(size_t num_pages, bool trap_dirty, bool resizable,
+                                       fbl::RefPtr<VmObjectPaged>* out_vmo);
+
+}  // namespace vm_unittest
+
+#endif  // ZIRCON_KERNEL_VM_UNITTESTS_TEST_HELPER_H_

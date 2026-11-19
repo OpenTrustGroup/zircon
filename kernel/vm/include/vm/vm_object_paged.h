@@ -252,6 +252,11 @@ private:
     zx_status_t AddZeroPageLocked(uint64_t offset, bool do_range_update = true,
                                   list_node* free_list = nullptr) TA_REQ(lock_);
 
+    // Records an access to |page|, which this VMO owns, for page aging. Ported from
+    // VmCowPages::UpdateOnAccessLocked (upstream): only a page that can be evicted is tracked,
+    // and a hardware fault is left to the page table accessed bits.
+    void UpdateOnAccessLocked(vm_page_t* page, uint pf_flags) TA_REQ(lock_);
+
     // Upstream's is_source_preserving_page_content(). A content-preserving source (the user
     // pager) owns the VMO's content, which is what makes the kernel-supplied zeroes beyond
     // supply_zero_offset_, and dirty tracking over them, meaningful.
