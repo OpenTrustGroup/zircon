@@ -201,8 +201,9 @@ static void MapRangeOverMarkers(uint32_t options) {
   ASSERT_EQ(0u, CommittedBytes(vmo->vmo()));
 
   zx_vaddr_t ptr;
-  ASSERT_OK(zx_vmar_map(zx_vmar_root_self(), 0, vmo->vmo().get(), 0, len,
-                        ZX_VM_FLAG_PERM_READ | ZX_VM_FLAG_PERM_WRITE | ZX_VM_FLAG_MAP_RANGE, &ptr));
+  ASSERT_OK(zx::vmar::root_self().map(
+      0, vmo->vmo(), 0, len,
+      ZX_VM_FLAG_PERM_READ | ZX_VM_FLAG_PERM_WRITE | ZX_VM_FLAG_MAP_RANGE, &ptr));
 
   uint64_t offset, length;
   ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
