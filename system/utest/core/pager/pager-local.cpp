@@ -15,6 +15,8 @@
 #include <fbl/type_support.h>
 #include <lib/zx/bti.h>
 #include <lib/zx/pmt.h>
+#include <lib/zx/port.h>
+#include <lib/zx/vmar.h>
 #include <lib/zx/vmo.h>
 #include <zircon/syscalls/iommu.h>
 
@@ -429,6 +431,76 @@ TEST(PagerLocal, DetachKeepsPinnedPage) {
   ASSERT_EQ(page_size, CommittedBytes(vmo->vmo()));
 
   ASSERT_OK(pmt.unpin());
+}
+
+// Tests that the pager is told a VMO is complete only once the VMO is gone, not when its last
+// handle closes, as upstream does: a mapping keeps the VMO alive past its handles.
+TEST(PagerLocal, CompleteWaitsForMapping) {
+  zx::pager pager;
+  ASSERT_OK(zx::pager::create(0, &pager));
+  zx::port port;
+  ASSERT_OK(zx::port::create(0, &port));
+
+  constexpr uint64_t kKey = 0x5a5a;
+  const uint64_t page_size = zx_system_get_page_size();
+  zx::vmo vmo;
+  ASSERT_OK(zx_pager_create_vmo(pager.get(), 0, port.get(), kKey, page_size,
+                                vmo.reset_and_get_address()));
+  zx_vaddr_t addr;
+  ASSERT_OK(zx::vmar::root_self().map(0, vmo, 0, page_size, ZX_VM_PERM_READ, &addr));
+  vmo.reset();
+
+  // The mapping still holds the VMO, so nothing is complete yet.
+  zx_port_packet_t packet;
+  ASSERT_EQ(ZX_ERR_TIMED_OUT, port.wait(zx::time(0), &packet, 1));
+
+  // Unmapping drops the last reference, and the VMO is complete.
+  ASSERT_OK(zx::vmar::root_self().unmap(addr, page_size));
+  ASSERT_OK(port.wait(zx::time(0), &packet, 1));
+  EXPECT_EQ(kKey, packet.key);
+  EXPECT_EQ(ZX_PKT_TYPE_PAGE_REQUEST, packet.type);
+  EXPECT_EQ(ZX_PAGER_VMO_COMPLETE, packet.page_request.command);
+}
+
+// Tests that a fault through a mapping that outlives the VMO's last handle still asks the pager
+// for the page, as upstream does, rather than failing because the handle closed. The pager has no
+// handle left to supply the page with, so the fault waits until the pager goes away, or until
+// kernel.userpager.overtime_timeout_seconds runs out.
+TEST(PagerLocal, MappingOutlivesHandleRefaults) {
+  zx::pager pager;
+  ASSERT_OK(zx::pager::create(0, &pager));
+  zx::port port;
+  ASSERT_OK(zx::port::create(0, &port));
+
+  constexpr uint64_t kKey = 0xa5a5;
+  const uint64_t page_size = zx_system_get_page_size();
+  zx::vmo vmo;
+  ASSERT_OK(zx_pager_create_vmo(pager.get(), 0, port.get(), kKey, page_size,
+                                vmo.reset_and_get_address()));
+  zx_vaddr_t addr;
+  ASSERT_OK(zx::vmar::root_self().map(0, vmo, 0, page_size, ZX_VM_PERM_READ, &addr));
+  vmo.reset();
+
+  TestThread t([addr]() -> bool {
+    return *reinterpret_cast<volatile uint8_t*>(addr) == 0;
+  });
+  ASSERT_TRUE(t.Start());
+  ASSERT_TRUE(t.WaitForBlocked());
+
+  // The request was sent before the thread blocked on it.
+  zx_port_packet_t packet;
+  ASSERT_OK(port.wait(zx::time(0), &packet, 1));
+  EXPECT_EQ(kKey, packet.key);
+  EXPECT_EQ(ZX_PKT_TYPE_PAGE_REQUEST, packet.type);
+  EXPECT_EQ(ZX_PAGER_VMO_READ, packet.page_request.command);
+  EXPECT_EQ(0u, packet.page_request.offset);
+  EXPECT_EQ(page_size, packet.page_request.length);
+
+  // Closing the pager fails the request, and the fault with it.
+  pager.reset();
+  ASSERT_TRUE(t.WaitForCrash(addr, ZX_ERR_BAD_STATE));
+
+  ASSERT_OK(zx::vmar::root_self().unmap(addr, page_size));
 }
 
 }  // namespace pager_tests

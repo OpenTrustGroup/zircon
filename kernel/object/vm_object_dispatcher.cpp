@@ -92,10 +92,6 @@ void VmObjectDispatcher::OnOneChild() {
     UpdateState(ZX_VMO_ZERO_CHILDREN, 0);
 }
 
-void VmObjectDispatcher::on_zero_handles() {
-    vmo_->CloseSource();
-}
-
 void VmObjectDispatcher::get_name(char out_name[ZX_MAX_NAME_LEN]) const {
     canary_.Assert();
     vmo_->get_name(out_name, ZX_MAX_NAME_LEN);

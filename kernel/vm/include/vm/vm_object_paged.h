@@ -119,7 +119,6 @@ public:
     zx_status_t WritebackBegin(uint64_t offset, uint64_t len) override;
     zx_status_t WritebackEnd(uint64_t offset, uint64_t len) override;
     void DetachSource() override;
-    void CloseSource() override;
 
     zx_status_t TakePages(uint64_t offset, uint64_t len, VmPageSpliceList* pages) override;
 
@@ -299,6 +298,10 @@ private:
     fbl::RefPtr<PageSource> page_source_;
 #if WITH_USER_PAGER
     bool page_source_detached_ TA_GUARDED(lock_) = false;
+    // The source page_source_ held before a detach, kept only so that the destructor can close
+    // it. Upstream keeps the source itself and marks it detached; this tree clears page_source_
+    // so that nothing reaches a detached source by mistake.
+    fbl::RefPtr<PageSource> detached_page_source_;
 #else
     // Without the pager no VMO has a page source, so none is ever detached.
     static constexpr bool page_source_detached_ = false;

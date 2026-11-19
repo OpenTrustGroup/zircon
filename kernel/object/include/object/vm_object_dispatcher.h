@@ -33,7 +33,6 @@ public:
     // VmObjectChildObserver implementation.
     void OnZeroChild() final;
     void OnOneChild() final;
-    void on_zero_handles() final;
 
     // SoloDispatcher implementation.
     zx_obj_type_t get_type() const final { return ZX_OBJ_TYPE_VMO; }

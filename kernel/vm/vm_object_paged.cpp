@@ -103,6 +103,20 @@ VmObjectPaged::~VmObjectPaged() {
         // free all of the pages attached to us
         page_list_.FreeAllPages();
     }
+
+    // As upstream's VmCowPages does, close the page source only now that the VMO is going away,
+    // rather than when its last handle closes: a mapping or a clone can keep the VMO alive past
+    // that, and faults through it still need the pager. The pager is told the VMO is complete
+    // here, unless a detach has told it already. Close after freeing the pages, as upstream does.
+    // A detached source is closed here too, as upstream's is.
+    if (page_source_) {
+        page_source_->Close();
+    }
+#if WITH_USER_PAGER
+    if (detached_page_source_) {
+        detached_page_source_->Close();
+    }
+#endif
 }
 
 zx_status_t VmObjectPaged::Create(uint32_t pmm_alloc_flags, uint64_t size, fbl::RefPtr<VmObject>* obj) {
@@ -881,9 +895,13 @@ void VmObjectPaged::DetachSource() {
     if (page_source_) {
         // Preserve detached state so future missing pages fail.
         page_source_->Detach();
-        page_source_ = nullptr;
 #if WITH_USER_PAGER
+        // Upstream keeps the detached source and closes it when the VMO is destroyed, which is
+        // what releases the pager's proxy for this VMO. Keep it aside for the destructor.
+        detached_page_source_ = fbl::move(page_source_);
         page_source_detached_ = true;
+#else
+        page_source_ = nullptr;
 #endif
         if (size_ > 0) {
             // Decommit pager-backed pages and tear down stale mappings.
@@ -911,32 +929,6 @@ void VmObjectPaged::DetachSource() {
                 pmm_free(&freed);
             }
         }
-    }
-}
-
-// Closes the page source (upstream drives this from VmObjectPaged/VmCowPages
-// teardown). 2018 moves page_source_ out under the lock and closes it unlocked.
-void VmObjectPaged::CloseSource() {
-    canary_.Assert();
-
-    fbl::RefPtr<PageSource> page_source;
-    {
-        fbl::AutoLock guard(&lock_);
-        if (page_source_) {
-            page_source = fbl::move(page_source_);
-#if WITH_USER_PAGER
-            page_source_detached_ = true;
-#endif
-            // Do NOT free the resident pages here. Unlike the destructor / DetachSource, CloseSource
-            // runs on on_zero_handles while COW clones of this pager-backed VMO may still be alive
-            // and reading the shared pages through parent_; freeing them would lose the clone's data.
-            // The pages stay resident (readable by clones); the evictor no longer spins on them
-            // because RemovePageForEviction dequeues a page whose source has been closed.
-        }
-    }
-
-    if (page_source) {
-        page_source->Close();
     }
 }
 
@@ -1224,7 +1216,7 @@ bool VmObjectPaged::RemovePageForEviction(vm_page_t* page, uint64_t offset,
     // Without a page source there is no way to bring the page back in, so it cannot be evicted.
     if (!page_source_) {
         // The page's page-queue backlink points at this VMO, but this VMO is no longer pager-backed
-        // (its source was detached/closed). Such a page can never be evicted, and leaving it in the
+        // (its source was detached). Such a page can never be evicted, and leaving it in the
         // pager-backed queue would make the evictor peek it forever without progress. Remove the
         // stale backlink so the eviction loop can move on. This mirrors upstream, where detaching a
         // page source frees the resident pages and thus removes them from the pager-backed queues.

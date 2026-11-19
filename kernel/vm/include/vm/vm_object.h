@@ -207,9 +207,6 @@ public:
     // Detaches the underlying page source, if present. Can be called multiple times.
     virtual void DetachSource() {}
 
-    // Closes the underlying page source, if present.
-    virtual void CloseSource() {}
-
     // The assocaited VmObjectDispatcher will set an observer to notify user mode.
     void SetChildObserver(VmObjectChildObserver* child_observer);
 
