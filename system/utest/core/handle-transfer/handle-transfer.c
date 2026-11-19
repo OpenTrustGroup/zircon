@@ -2,11 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <threads.h>
 #include <time.h>
 
 #include <zircon/syscalls.h>
+#include <zircon/syscalls/object.h>
+#include <zircon/threads.h>
 #include <unittest/unittest.h>
 
 // This example tests transferring channel handles through channels. To do so, it:
@@ -74,69 +77,84 @@ bool handle_transfer_test(void) {
     END_TEST;
 }
 
-static int thread(void* arg) {
-    // sleep for 10ms
-    // this is race-prone, but until there's a way to wait for a thread to be
-    // blocked, there's no better way to determine that the other thread has
-    // entered handle_wait_one.
-    struct timespec t = (struct timespec){
-        .tv_sec = 0,
-        .tv_nsec = 10 * 1000 * 1000,
-    };
-    nanosleep(&t, NULL);
+// Set while wait_thread waits on its channel; see wait_thread_blocked.
+static atomic_int in_wait;
 
-    // Send A0 through B1 to B0.
-    zx_handle_t* A = (zx_handle_t*)arg;
-    zx_handle_t* B = A + 2;
-    zx_status_t status = zx_channel_write(B[1], 0, NULL, 0u, &A[0], 1);
-    if (status != ZX_OK) {
-        UNITTEST_FAIL_TRACEF("failed to write message with handle A0 to B1: %d\n", status);
-        goto thread_exit;
+static int wait_thread(void* arg) {
+    zx_handle_t channel = *(zx_handle_t*)arg;
+    atomic_store(&in_wait, 1);
+    zx_status_t status = zx_object_wait_one(channel, ZX_CHANNEL_PEER_CLOSED, ZX_TIME_INFINITE, NULL);
+    atomic_store(&in_wait, 0);
+    return status;
+}
+
+// Wait, possibly forever, until |thread| is blocked while |in_wait| is set. This tree reports any
+// blocked thread as ZX_THREAD_STATE_BLOCKED, so the flag is what ties the state to the wait; a
+// thread caught blocked on something else just before it is shows up as a late wait below.
+static bool wait_thread_blocked(zx_handle_t thread) {
+    while (true) {
+        if (atomic_load(&in_wait)) {
+            zx_info_thread_t info;
+            ASSERT_EQ(zx_object_get_info(thread, ZX_INFO_THREAD, &info, sizeof(info), NULL, NULL),
+                      ZX_OK, "");
+            if (info.state == ZX_THREAD_STATE_BLOCKED)
+                break;
+        }
+        zx_nanosleep(zx_deadline_after(ZX_MSEC(1)));
     }
-
-    // Read from B0 into H, thus canceling any waits on A0.
-    zx_handle_t H;
-    uint32_t num_handles = 1;
-    status = zx_channel_read(B[0], 0, NULL, &H, 0, num_handles, NULL, &num_handles);
-    if (status != ZX_OK || num_handles < 1) {
-        UNITTEST_FAIL_TRACEF("failed to read message handle H from B0: %d\n", status);
-    }
-
-thread_exit:
-    return 0;
+    return true;
 }
 
 // This tests canceling a wait when a handle is transferred.
 //   There are two channels: A0-A1 and B0-B1.
-//   A thread is created that sends A0 from B1 to B0.
-//   main() waits on A0.
-//   The thread then reads from B0, which should cancel the wait in main().
+//   A thread waits on A0.
+//   main() sends A0 through B1 to B0, then reads it back from B0, which should cancel the wait.
 // See [ZX-103].
+// The thread used to send A0 while main() waited, 10 ms after it started, and main() gave it a
+// second; on a busy host either guess could be wrong. Upstream later turned the test around as
+// here, and waits until the thread is blocked before it sends A0. If the thread still reaches the
+// wait late, it waits on a handle that is gone (ZX_ERR_BAD_HANDLE) or back with main() (woken by
+// closing A1, ZX_OK); then the round is repeated, a bounded number of times so that a wait the
+// transfer never cancels still fails the test.
 bool handle_transfer_cancel_wait_test(void) {
     BEGIN_TEST;
-    zx_handle_t A[4];
-    zx_handle_t* B = &A[2];
-    zx_status_t status = zx_channel_create(0, A, A + 1);
-    char msg[512];
-    snprintf(msg, sizeof(msg), "failed to create channel A[0,1]: %d\n", status);
-    EXPECT_EQ(status, 0, msg);
-    status = zx_channel_create(0, B, B + 1);
-    snprintf(msg, sizeof(msg), "failed to create channel B[0,1]: %d\n", status);
-    EXPECT_EQ(status, 0, msg);
 
-    thrd_t thr;
-    int ret = thrd_create_with_name(&thr, thread, A, "write thread");
-    EXPECT_EQ(ret, thrd_success, "failed to create write thread");
+    int result = ZX_ERR_INTERNAL;
+    for (int round = 0; round < 100; ++round) {
+        zx_handle_t A[2];
+        zx_handle_t B[2];
+        ASSERT_EQ(zx_channel_create(0, &A[0], &A[1]), ZX_OK, "failed to create channel A");
+        ASSERT_EQ(zx_channel_create(0, &B[0], &B[1]), ZX_OK, "failed to create channel B");
 
-    zx_signals_t signals = ZX_CHANNEL_PEER_CLOSED;
-    status = zx_object_wait_one(A[0], signals, zx_deadline_after(ZX_SEC(1)), NULL);
-    EXPECT_NE(ZX_ERR_TIMED_OUT, status, "failed to complete wait when handle transferred");
+        atomic_store(&in_wait, 0);
+        zx_handle_t waited = A[0];
+        thrd_t thr;
+        ASSERT_EQ(thrd_create_with_name(&thr, wait_thread, &waited, "wait thread"), thrd_success,
+                  "failed to create wait thread");
+        ASSERT_TRUE(wait_thread_blocked(thrd_get_zx_handle(thr)), "");
 
-    thrd_join(thr, NULL);
-    zx_handle_close(B[1]);
-    zx_handle_close(B[0]);
-    zx_handle_close(A[1]);
-    zx_handle_close(A[0]);
+        // Send A0 through B1 to B0, then read it back, thus canceling the wait on A0.
+        ASSERT_EQ(zx_channel_write(B[1], 0, NULL, 0u, &A[0], 1), ZX_OK,
+                  "failed to write message with handle A0 to B1");
+        uint32_t num_handles = 0;
+        ASSERT_EQ(zx_channel_read(B[0], 0, NULL, &A[0], 0, 1, NULL, &num_handles), ZX_OK,
+                  "failed to read message handle A0 from B0");
+        ASSERT_EQ(num_handles, 1u, "");
+
+        // Wake a wait that started only after the read.
+        zx_handle_close(A[1]);
+        ASSERT_EQ(thrd_join(thr, &result), thrd_success, "failed to join wait thread");
+        zx_handle_close(A[0]);
+        zx_handle_close(B[0]);
+        zx_handle_close(B[1]);
+        if (result == ZX_ERR_BAD_HANDLE || result == ZX_OK) {
+            unittest_printf("wait thread was late (%d), trying again\n", result);
+            continue;
+        }
+        break;
+    }
+    EXPECT_EQ(result, ZX_ERR_CANCELED, "failed to cancel wait when handle transferred");
+
     END_TEST;
 }
 
