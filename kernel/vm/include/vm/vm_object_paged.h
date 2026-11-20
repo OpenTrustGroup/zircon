@@ -266,6 +266,12 @@ private:
     // VmCowPages::UpdateDirtyStateLocked.
     void MarkPageCleanLocked(vm_page_t* p, uint64_t offset) TA_REQ(lock_);
 
+    // Move |p|, this VMO's page at |offset|, into the Wired queue as it is first pinned, and back
+    // out of it as it is last unpinned. While a page is pinned its dirty and clean transitions
+    // leave it in the Wired queue, as in later upstream releases.
+    void MoveToWiredLocked(vm_page_t* p, uint64_t offset) TA_REQ(lock_);
+    void MoveToNotWiredLocked(vm_page_t* p, uint64_t offset) TA_REQ(lock_);
+
     // Upstream's has_pager_backlinks_locked(): whether this VMO's own pages are the pager's, which
     // upstream keeps out of zero page de-duplication. A detached VMO keeps its source and still
     // counts. A clone of a pager-backed VMO holds no source and does not; its pages are its own.

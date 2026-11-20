@@ -51,6 +51,12 @@ void PageQueues::MarkAccessed(vm_page_t* page) {}
 
 void PageQueues::MoveToPagerBacked(vm_page_t* page, VmObjectPaged* object, uint64_t page_offset) {}
 
+void PageQueues::MoveToWired(vm_page_t* page) {}
+
+void PageQueues::MoveToWired(vm_page_t* page, VmObjectPaged* object, uint64_t page_offset) {}
+
+void PageQueues::MoveToUnswappable(vm_page_t* page) {}
+
 void PageQueues::MoveToPagerBackedDirty(vm_page_t* page, VmObjectPaged* object,
                                         uint64_t page_offset) {}
 

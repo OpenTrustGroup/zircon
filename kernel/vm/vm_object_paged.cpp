@@ -822,10 +822,14 @@ zx_status_t VmObjectPaged::WritebackBegin(uint64_t offset, uint64_t len) {
     }
     uint64_t end = fbl::min(offset + len, supply_zero_offset_);
 
-    // Transition pages from Dirty to CLEANING.
+    // Transition pages from Dirty to CLEANING. As upstream does, a pinned page stays Dirty for as
+    // long as it is pinned: whoever pinned it may still be writing to it, so a writeback begun now
+    // could not tell the pager that the page is clean. The pinned page stays in the Wired queue,
+    // and is written back once it has been unpinned.
     page_list_.ForEveryPageInRange(
         [](VmPageOrMarker* slot, uint64_t off) {
-            if (slot->IsPage() && (slot->Page()->flags & VM_PAGE_PAGER_DIRTY)) {
+            if (slot->IsPage() && (slot->Page()->flags & VM_PAGE_PAGER_DIRTY) &&
+                slot->Page()->object.pin_count == 0) {
                 // AwaitingClean stays in the Dirty queue, as upstream asserts.
                 DEBUG_ASSERT(pmm_page_queues().DebugPageIsPagerBackedDirty(slot->Page()));
                 slot->Page()->flags |= VM_PAGE_PAGER_CLEANING;
@@ -1241,13 +1245,10 @@ bool VmObjectPaged::RemovePageForEviction(vm_page_t* page, uint64_t offset,
         return false;
     }
 
-    // Pinned pages may be in use by DMA, so they cannot be safely evicted. Simulate an access to
-    // move the page off the tail of the eviction queue, so the eviction loop advances instead of
-    // repeatedly reconsidering the same non-evictable page. Upstream never encounters pinned pages
-    // here because they live in a separate wired queue; the 2018 port keeps them in the
-    // pager-backed queues, so they must be moved out explicitly to guarantee forward progress.
+    // Pinned pages may be in use by DMA, so they cannot be safely evicted. A pinned page sits in
+    // the Wired queue, which the evictor does not peek, so as upstream this only turns away a
+    // caller that names a pinned page directly.
     if (page->object.pin_count != 0) {
-        pmm_page_queues().MarkAccessed(page);
         return false;
     }
 
@@ -1585,9 +1586,11 @@ void VmObjectPaged::MarkPageDirtyLocked(vm_page_t* p, uint64_t offset) {
     p->flags = static_cast<uint8_t>(p->flags & ~VM_PAGE_PAGER_CLEANING);
     // Only the pager's own pages are queued by dirty state. A page of an anonymous VMO or of a
     // clone gets the flag too when it is written, but stays in the queue it is in. A page that was
-    // dirty already, AwaitingClean included, is in the Dirty queue already.
+    // dirty already, AwaitingClean included, is in the Dirty queue already. A pinned page stays in
+    // the Wired queue, as in later upstream releases, and moves to the Dirty queue when it is last
+    // unpinned.
     if (!was_dirty && is_source_preserving_page_content() &&
-        p->state == VM_PAGE_STATE_OBJECT) {
+        p->state == VM_PAGE_STATE_OBJECT && p->object.pin_count == 0) {
         pmm_page_queues().MoveToPagerBackedDirty(p, this, offset);
     }
 }
@@ -1596,9 +1599,45 @@ void VmObjectPaged::MarkPageCleanLocked(vm_page_t* p, uint64_t offset) {
     DEBUG_ASSERT(IS_PAGE_ALIGNED(offset));
     p->flags = static_cast<uint8_t>(p->flags & ~(VM_PAGE_PAGER_DIRTY | VM_PAGE_PAGER_CLEANING));
     // As upstream does, a page that has just been written back goes to the newest queue rather
-    // than back to the age it had before it was dirtied.
-    if (is_source_preserving_page_content() && p->state == VM_PAGE_STATE_OBJECT) {
+    // than back to the age it had before it was dirtied. A pinned page, which a read pin taken
+    // after the writeback began can leave here, stays in the Wired queue until it is unpinned.
+    if (is_source_preserving_page_content() && p->state == VM_PAGE_STATE_OBJECT &&
+        p->object.pin_count == 0) {
         pmm_page_queues().MoveToPagerBacked(p, this, offset);
+    }
+}
+
+// Ported from VmCowPages::MoveToWiredLocked (upstream F7): a pinned page leaves the queues the
+// evictor and the scanner look at. One of the pager's pages keeps its backlink, which upstream
+// retains so that the page can still be found from its queue entry; this tree's MoveToWired
+// without an object would clear it.
+void VmObjectPaged::MoveToWiredLocked(vm_page_t* p, uint64_t offset) {
+    // A page the kernel wired into a VMO directly, as CreateFromROData does, is in no queue.
+    if (p->state != VM_PAGE_STATE_OBJECT) {
+        return;
+    }
+    if (page_source_) {
+        pmm_page_queues().MoveToWired(p, this, offset);
+    } else {
+        pmm_page_queues().MoveToWired(p);
+    }
+}
+
+// Ported from VmCowPages::MoveToNotWiredLocked (upstream F7): an unpinned page of the pager goes
+// back to the Dirty queue if it is dirty or awaiting clean, and to the newest pager-backed queue if
+// it is clean; any other page goes back to the unswappable queue.
+void VmObjectPaged::MoveToNotWiredLocked(vm_page_t* p, uint64_t offset) {
+    if (p->state != VM_PAGE_STATE_OBJECT) {
+        return;
+    }
+    if (page_source_) {
+        if (is_source_preserving_page_content() && (p->flags & VM_PAGE_PAGER_DIRTY)) {
+            pmm_page_queues().MoveToPagerBackedDirty(p, this, offset);
+        } else {
+            pmm_page_queues().MoveToPagerBacked(p, this, offset);
+        }
+    } else {
+        pmm_page_queues().MoveToUnswappable(p);
     }
 }
 
@@ -2244,7 +2283,8 @@ zx_status_t VmObjectPaged::PinLocked(uint64_t offset, uint64_t len) {
 
     uint64_t expected_next_off = start_page_offset;
     zx_status_t status = page_list_.ForEveryPageInRange(
-        [&expected_next_off](const VmPageOrMarker* slot, uint64_t off) {
+        [this, &expected_next_off](const VmPageOrMarker* slot, uint64_t off)
+            TA_NO_THREAD_SAFETY_ANALYSIS {
             // A marker has no page to pin, so the range is not fully committed.
             if (off != expected_next_off || !slot->IsPage()) {
                 return ZX_ERR_NOT_FOUND;
@@ -2257,6 +2297,9 @@ zx_status_t VmObjectPaged::PinLocked(uint64_t offset, uint64_t len) {
             }
 
             p->object.pin_count++;
+            if (p->object.pin_count == 1) {
+                MoveToWiredLocked(p, off);
+            }
             expected_next_off = off + PAGE_SIZE;
             return ZX_ERR_NEXT;
         },
@@ -2293,7 +2336,8 @@ void VmObjectPaged::UnpinLocked(uint64_t offset, uint64_t len) {
 
     uint64_t expected_next_off = start_page_offset;
     zx_status_t status = page_list_.ForEveryPageInRange(
-        [&expected_next_off](const VmPageOrMarker* slot, uint64_t off) {
+        [this, &expected_next_off](const VmPageOrMarker* slot, uint64_t off)
+            TA_NO_THREAD_SAFETY_ANALYSIS {
             if (off != expected_next_off || !slot->IsPage()) {
                 return ZX_ERR_NOT_FOUND;
             }
@@ -2302,6 +2346,9 @@ void VmObjectPaged::UnpinLocked(uint64_t offset, uint64_t len) {
             DEBUG_ASSERT(p->state == VM_PAGE_STATE_OBJECT);
             ASSERT(p->object.pin_count > 0);
             p->object.pin_count--;
+            if (p->object.pin_count == 0) {
+                MoveToNotWiredLocked(p, off);
+            }
             expected_next_off = off + PAGE_SIZE;
             return ZX_ERR_NEXT;
         },
