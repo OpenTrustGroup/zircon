@@ -80,6 +80,8 @@ class TestPmmNode {
 
   Evictor* evictor() { return &evictor_; }
 
+  Mutex* EvictionLock() { return &evictor_.eviction_lock_; }
+
  private:
   PmmNode node_;
   Evictor evictor_;
@@ -946,6 +948,74 @@ static bool evictor_external_target_test() {
   END_TEST;
 }
 
+// Tests that an eviction waiting for another to finish lends its priority to the one in flight, as
+// the OOM thread needs when a console eviction holds the eviction lock, and that it still evicts
+// once the lock is free.
+static bool evictor_wait_inherits_priority_test() {
+  BEGIN_TEST;
+  AutoVmScannerDisable scanner_disable;
+
+  // Create a pager backed vmo to evict pages from.
+  fbl::RefPtr<VmObjectPaged> vmo;
+  static constexpr size_t kNumPages = 10;
+  ASSERT_EQ(ZX_OK, create_precommitted_pager_backed_vmo(kNumPages * PAGE_SIZE, &vmo), "");
+
+  // Promote the pages for eviction.
+  vmo->HintRange(0, kNumPages * PAGE_SIZE, VmObject::EvictionHint::DontNeed);
+
+  TestPmmNode node;
+  // Only evict from pager backed vmos.
+  node.evictor()->SetDiscardableEvictionsPercent(0);
+
+  struct Args {
+    Evictor* evictor;
+    Evictor::EvictedPageCounts counts;
+  } args = {node.evictor(), {}};
+
+  // Evict from a high priority thread, as the OOM thread does. Create it before taking the lock,
+  // so that a failure to create it does not leave the lock held.
+  thread_t* waiter = thread_create(
+      "evictor-waiter",
+      [](void* arg) -> int {
+        auto args = static_cast<Args*>(arg);
+        args->counts = args->evictor->EvictFromExternalTarget(Evictor::EvictionTarget{
+            .pending = true,
+            .free_pages_target = 0,
+            .min_pages_to_free = 5,
+            .level = Evictor::EvictionLevel::IncludeNewest,
+        });
+        return 0;
+      },
+      &args, HIGH_PRIORITY, DEFAULT_STACK_SIZE);
+  ASSERT_NONNULL(waiter, "");
+
+  // Stand in for an eviction in flight.
+  node.EvictionLock()->Acquire();
+  thread_resume(waiter);
+
+  // Once the waiter blocks on the lock, this thread runs at its priority. The kernel unit tests
+  // have no timeout of their own, so bound the poll: a waiter that never lends its priority fails
+  // the test rather than hanging it.
+  const zx_time_t deadline = current_time() + ZX_SEC(10);
+  while (get_current_thread()->effec_priority < HIGH_PRIORITY && current_time() < deadline) {
+    thread_sleep_relative(ZX_MSEC(1));
+  }
+  EXPECT_GE(get_current_thread()->effec_priority, HIGH_PRIORITY, "the waiter lends its priority");
+  // Nothing was evicted while the lock was held.
+  EXPECT_EQ(node.FreePages(), 0u, "");
+
+  node.EvictionLock()->Release();
+  int retcode;
+  ASSERT_EQ(ZX_OK, thread_join(waiter, &retcode, ZX_TIME_INFINITE), "");
+
+  // The priority went back with the lock, and the waiter evicted once it got the lock.
+  EXPECT_LT(get_current_thread()->effec_priority, HIGH_PRIORITY, "");
+  EXPECT_EQ(args.counts.pager_backed, 5u, "");
+  EXPECT_EQ(node.FreePages(), 5u, "");
+
+  END_TEST;
+}
+
 UNITTEST_START_TESTCASE(evictor_tests)
 VM_UNITTEST(evictor_set_target_test)
 VM_UNITTEST(evictor_combine_targets_test)
@@ -961,6 +1031,7 @@ VM_UNITTEST(evictor_continuous_combine_targets_test)
 VM_UNITTEST(evictor_continuous_repeated_test)
 VM_UNITTEST(evictor_dont_need_pager_backed_test)
 VM_UNITTEST(evictor_external_target_test)
+VM_UNITTEST(evictor_wait_inherits_priority_test)
 UNITTEST_END_TESTCASE(evictor_tests, "evictor", "Evictor tests");
 
 }  // namespace vm_unittest

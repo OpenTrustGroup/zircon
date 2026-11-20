@@ -79,10 +79,14 @@ constexpr size_t kEvictionMarginPercent = 25;
 // through a mapping ages out like any other and can be evicted here, to be
 // faulted back in from the pager. TODO(OT-241): harvest the accessed bits.
 //
-// This runs inline on the OOM thread and waits without a deadline for any
-// eviction already in flight, so a console "scanner reclaim_all" can delay the
-// kill. Console eviction is a debugging tool, and giving the OOM thread its own
-// concurrent eviction would just overshoot the target.
+// This runs inline on the OOM thread and waits for any eviction already in
+// flight, so a console "scanner reclaim_all" can delay the kill. The wait is on
+// the evictor's mutex, which lends the OOM thread's priority to the holder, so
+// the delay is the rest of that eviction at the OOM thread's priority. The
+// kernel lends a priority one level deep only: a holder blocked on a VMO lock
+// does not pass it on to that lock's owner. Console eviction is a debugging
+// tool, and giving the OOM thread its own concurrent eviction would just
+// overshoot the target.
 #if WITH_USER_PAGER
 static size_t oom_evict(size_t shortfall_bytes, size_t redline_bytes) {
     const size_t free_target_bytes =

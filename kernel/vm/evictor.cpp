@@ -267,16 +267,8 @@ Evictor::EvictedPageCounts Evictor::EvictUntilTargetsMet(uint64_t min_pages_to_e
     return total_evicted_counts;
   }
 
-  // Wait until no eviction attempts are ongoing, so that we don't overshoot the free pages target.
-  //
-  // TODO(OT-240): this wait is unbounded, so a console "scanner reclaim" issued while another
-  // eviction is in flight parks the console thread with no way out. Give the synchronous entry
-  // point a deadline, and have it report that it gave up rather than evicting nothing silently.
-  no_ongoing_eviction_.WaitDeadline(ZX_TIME_INFINITE, Interruptible::No);
-  auto signal_cleanup = fbl::MakeAutoCall([&]() {
-    // Unblock any waiting eviction requests.
-    no_ongoing_eviction_.Signal();
-  });
+  // Lock the eviction attempts so that we don't overshoot the free pages target.
+  Guard<Mutex> eviction_guard{&eviction_lock_};
 
   uint64_t total_non_loaned_pages_freed = 0;
 

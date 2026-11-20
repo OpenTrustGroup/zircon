@@ -189,9 +189,15 @@ class Evictor {
   // above.
   EvictionTarget one_shot_eviction_target_ TA_GUARDED(lock_) = {};
 
-  // Event that enforces only one eviction attempt to be active at any time. This prevents us from
+  // Mutex that enforces only one eviction attempt to be active at any time. This prevents us from
   // overshooting the free memory targets required by various simultaneous eviction requests.
-  AutounsignalEvent no_ongoing_eviction_{true};
+  //
+  // F7 uses an event here; upstream fef1f5da0de8 made it this mutex. A mutex passes the priority
+  // of a waiter on to its holder, which an event does not: the OOM thread runs at high priority,
+  // and a console eviction holding the lock on a low priority thread would otherwise keep it
+  // waiting for as long as that thread is kept off the CPU. The lock is held for a whole eviction:
+  // F29's shared counts between concurrent evictions (dd9e8ed82680) are not ported.
+  DECLARE_MUTEX(Evictor) eviction_lock_;
 
   // Upstream uses a MonitoredSpinLock so that the lockup detector can attribute a long critical
   // section to it; the 2018 tree has neither the lockup detector nor a lockdep-aware spinlock. A
