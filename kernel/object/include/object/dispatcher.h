@@ -93,6 +93,8 @@ public:
     using fbl::RefCounted<Dispatcher>::Release;
     using fbl::RefCounted<Dispatcher>::Adopt;
     using fbl::RefCounted<Dispatcher>::AddRefMaybeInDestructor;
+    // For tests that check what still holds a dispatcher.
+    using fbl::RefCounted<Dispatcher>::ref_count_debug;
 
     // At construction, the object's state tracker is asserting
     // |signals|.

@@ -60,6 +60,7 @@ ifeq (true,$(call TOBOOL,$(WITH_USER_PAGER)))
 MODULE_SRCS += \
     $(LOCAL_DIR)/pager_dispatcher.cpp \
     $(LOCAL_DIR)/pager_proxy.cpp \
+    $(LOCAL_DIR)/pager_proxy_tests.cpp \
 
 GLOBAL_DEFINES += WITH_USER_PAGER=1
 

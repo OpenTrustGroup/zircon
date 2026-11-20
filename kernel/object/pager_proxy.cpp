@@ -243,6 +243,16 @@ void PagerProxy::OnDispatcherClose() {
       // We successfully cancelled the message, so we don't have to worry about
       // PagerProxy::Free being called, and can immediately break the refptr cycle.
       complete_pending_ = false;
+      // Upstream stops at clearing complete_pending_, which leaves the cycle in place: Free is the
+      // only other place that drops page_source_, and the port will never call it for a packet it
+      // no longer holds. The source is closed by now, so let it go as Free would. self_src was
+      // declared before the guard, so the reference is dropped after the lock. It may already hold
+      // the same source, taken for the Close above, and this tree's RefPtr move assignment swaps
+      // rather than releases, which would hand that reference back to page_source_; drop it first.
+      // The reset cannot release the last reference, since page_source_ still holds one.
+      DEBUG_ASSERT(page_source_closed_);
+      self_src.reset();
+      self_src = ktl::move(page_source_);
     } else {
       // If we failed to cancel the message, then there is a pending call to PagerProxy::Free. It
       // will cleanup the RefPtr cycle, although only if page_source_closed_ is true, which should
