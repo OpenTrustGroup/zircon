@@ -12,7 +12,12 @@
 #include <vm/vm_object_physical.h>
 #include <fbl/alloc_checker.h>
 
-static constexpr uint kPfFlags = VMM_PF_FLAG_WRITE | VMM_PF_FLAG_SW_FAULT;
+// GetPage only ever reads guest memory: its one user walks the guest's page tables to fetch an
+// instruction. So it looks pages up for reading. Asking for a write would commit a page the guest
+// never wrote, and hand a clean page of a pager-backed VMO out for writing without the pager
+// knowing; the guest's own writes take stage-2 faults, which track dirty pages. Upstream removed
+// GetPage when instruction fetch moved to user space.
+static constexpr uint kPfFlags = VMM_PF_FLAG_SW_FAULT;
 static constexpr uint kMmuFlags =
     ARCH_MMU_FLAG_CACHED |
     ARCH_MMU_FLAG_PERM_READ |

@@ -138,6 +138,33 @@ static bool guest_physical_address_space_get_page() {
     END_TEST;
 }
 
+// Tests that GetPage only reads guest memory: looking up a page the guest has never written
+// commits nothing and finds the zero page, shared by every such page.
+static bool guest_physical_address_space_get_page_uncommitted() {
+    BEGIN_TEST;
+
+    if (!hypervisor_supported()) {
+        return true;
+    }
+
+    // Setup, with nothing committed.
+    fbl::RefPtr<VmObject> vmo;
+    zx_status_t status = VmObjectPaged::Create(0, 2 * PAGE_SIZE, &vmo);
+    EXPECT_EQ(ZX_OK, status, "Failed to create vmo.\n");
+    fbl::unique_ptr<hypervisor::GuestPhysicalAddressSpace> gpas;
+    status = create_gpas(vmo, &gpas);
+    EXPECT_EQ(ZX_OK, status, "Failed to create GuestPhysicalAddressSpace.\n");
+
+    paddr_t first = 0;
+    paddr_t second = 0;
+    EXPECT_EQ(ZX_OK, gpas->GetPage(0, &first), "Failed to read the first page.\n");
+    EXPECT_EQ(ZX_OK, gpas->GetPage(PAGE_SIZE, &second), "Failed to read the second page.\n");
+    EXPECT_EQ(first, second, "Both pages should be the zero page.\n");
+    EXPECT_EQ(0u, vmo->AllocatedPages(), "GetPage committed a page.\n");
+
+    END_TEST;
+}
+
 static bool guest_physical_address_space_get_page_complex() {
     BEGIN_TEST;
 
@@ -249,6 +276,7 @@ static bool guest_physical_address_space_map_interrupt_controller() {
 UNITTEST_START_TESTCASE(hypervisor_tests)
 HYPERVISOR_UNITTEST(guest_physical_address_space_unmap_range)
 HYPERVISOR_UNITTEST(guest_physical_address_space_get_page)
+HYPERVISOR_UNITTEST(guest_physical_address_space_get_page_uncommitted)
 HYPERVISOR_UNITTEST(guest_physical_address_space_get_page_complex)
 HYPERVISOR_UNITTEST(guest_physical_address_space_get_page_not_present)
 HYPERVISOR_UNITTEST(guest_physical_address_space_map_interrupt_controller)
