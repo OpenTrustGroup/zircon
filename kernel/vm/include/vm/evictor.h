@@ -18,6 +18,7 @@
 #include <vm/page_queues_shims.h>
 
 class PageQueues;
+class PmmNode;
 
 namespace vm_unittest {
 class TestPmmNode;
@@ -31,10 +32,9 @@ class TestPmmNode;
 // maintain a free memory level.
 // This class is thread-safe.
 //
-// The 2018 tree has a single pmm node, kept in a file-static PmmNode in pmm.cpp with no accessor,
-// so this evictor reaches it through the pmm_*() free functions instead of holding a PmmNode
-// pointer. The page queues are still held by pointer, as upstream does, so that test code can
-// point an evictor at queues of its own.
+// The 2018 tree has a single pmm node and the evictor is not a part of it, so the public
+// constructor takes no node and uses the pmm's own, from pmm_global_node(). As upstream, test code
+// can point an evictor at a node and at page queues of its own.
 class Evictor {
  public:
   enum class EvictionLevel : uint8_t {
@@ -51,7 +51,7 @@ class Evictor {
   // trigger and perform the eviction.
   struct EvictionTarget {
     bool pending = false;
-    // The desired value to get the pmm's free page count to
+    // The desired value to get |pmm_node_|'s free page count to
     uint64_t free_pages_target = 0;
     // A minimum amount of pages we want to evict, regardless of how much free memory is available.
     uint64_t min_pages_to_free = 0;
@@ -142,8 +142,8 @@ class Evictor {
   bool IsEvictionEnabled() const;
 
  private:
-  // Private constructor for test code to specify |queues| not owned by the pmm.
-  explicit Evictor(PageQueues* queues);
+  // Private constructor for test code to specify |queues| not owned by |node|.
+  Evictor(PmmNode* node, PageQueues* queues);
 
   // Helpers for testing.
   EvictionTarget DebugGetOneShotEvictionTarget() const;
@@ -197,6 +197,9 @@ class Evictor {
 
   // Used by the eviction thread to wait for eviction requests.
   AutounsignalEvent eviction_signal_;
+
+  // The PmmNode whose free level the Evictor monitors, and frees pages to.
+  PmmNode* const pmm_node_;
 
   // The set of PageQueues that the Evictor evicts pages from.
   //

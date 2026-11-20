@@ -17,6 +17,8 @@
 #include <vm/page_source.h>
 #include <vm/vm_object_paged.h>
 
+#define VM_UNITTEST(fname) UNITTEST(#fname, fname)
+
 namespace vm_unittest {
 
 // Stubbed page provider that is intended to be allowed to create a vmo that believes it is backed

@@ -34,6 +34,10 @@
 #include "pmm_node.h"
 */
 
+// The PmmNode type is needed after all, so that a unit test can point an evictor at a node of its
+// own as upstream's does; pmm.cpp now hands out its node through pmm_global_node().
+#include "pmm_node.h"
+
 namespace {
 
 // Unlike upstream's Counter (whose KCOUNTER macro terminates itself), the 2018
@@ -72,9 +76,9 @@ Evictor g_evictor;
 
 Evictor& pmm_evictor() { return g_evictor; }
 
-Evictor::Evictor() : page_queues_(&pmm_page_queues()) {}
+Evictor::Evictor() : pmm_node_(pmm_global_node()), page_queues_(&pmm_page_queues()) {}
 
-Evictor::Evictor(PageQueues* queues) : page_queues_(queues) {}
+Evictor::Evictor(PmmNode* node, PageQueues* queues) : pmm_node_(node), page_queues_(queues) {}
 
 Evictor::~Evictor() { DisableEviction(); }
 
@@ -191,14 +195,14 @@ Evictor::EvictedPageCounts Evictor::EvictOneShotFromPreloadedTarget() {
     return total_evicted_counts;
   }
 
-  uint64_t free_pages_before = pmm_count_free_pages();
+  uint64_t free_pages_before = pmm_node_->CountFreePages();
 
   total_evicted_counts =
       EvictUntilTargetsMet(target.min_pages_to_free, target.free_pages_target, target.level);
 
   if (target.print_counts) {
     printf("[EVICT]: Free memory before eviction was %zuMB and after eviction is %zuMB\n",
-           free_pages_before * PAGE_SIZE / MB, pmm_count_free_pages() * PAGE_SIZE / MB);
+           free_pages_before * PAGE_SIZE / MB, pmm_node_->CountFreePages() * PAGE_SIZE / MB);
     if (total_evicted_counts.pager_backed > 0) {
       printf("[EVICT]: Evicted %lu user pager backed pages\n", total_evicted_counts.pager_backed);
     }
@@ -269,7 +273,7 @@ Evictor::EvictedPageCounts Evictor::EvictUntilTargetsMet(uint64_t min_pages_to_e
   uint64_t total_non_loaned_pages_freed = 0;
 
   while (true) {
-    const uint64_t free_pages = pmm_count_free_pages();
+    const uint64_t free_pages = pmm_node_->CountFreePages();
     uint64_t pages_to_free = 0;
     if (total_non_loaned_pages_freed < min_pages_to_evict) {
       pages_to_free = min_pages_to_evict - total_non_loaned_pages_freed;
@@ -413,7 +417,9 @@ Evictor::EvictedPageCounts Evictor::EvictPagerBacked(uint64_t target_pages,
     }
   }
 
-  pmm_free(&freed_list);
+  // Upstream's PmmNode::FreeList is Free here.
+  DEBUG_ASSERT(pmm_node_);
+  pmm_node_->Free(&freed_list);
 
   kcounter_add(pager_backed_pages_evicted,
                static_cast<int64_t>(counts.pager_backed + counts.pager_backed_loaned));
@@ -481,13 +487,13 @@ int Evictor::EvictionThreadLoop() {
       target = continuous_eviction_target_;
     }
 
-    uint64_t free_pages_before = pmm_count_free_pages();
+    uint64_t free_pages_before = pmm_node_->CountFreePages();
 
     evicted = EvictUntilTargetsMet(target.min_pages_to_free, target.free_pages_target, target.level);
 
     if (target.print_counts) {
       printf("[EVICT]: Free memory before eviction was %zuMB and after eviction is %zuMB\n",
-             free_pages_before * PAGE_SIZE / MB, pmm_count_free_pages() * PAGE_SIZE / MB);
+             free_pages_before * PAGE_SIZE / MB, pmm_node_->CountFreePages() * PAGE_SIZE / MB);
       if (evicted.pager_backed > 0) {
         printf("[EVICT]: Evicted %lu user pager backed pages\n", evicted.pager_backed);
       }

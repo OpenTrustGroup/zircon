@@ -80,6 +80,10 @@ private:
 
 };
 
+// The pmm's one node, which pmm.cpp keeps file-static. Upstream's evictor is a part of its
+// PmmNode; this tree's is not, so it reaches the node through here.
+PmmNode* pmm_global_node();
+
 // We don't need to hold the arena lock while executing this, since it is
 // only accesses values that are set once during system initialization.
 inline vm_page_t* PmmNode::PaddrToPage(paddr_t addr) TA_NO_THREAD_SAFETY_ANALYSIS {
