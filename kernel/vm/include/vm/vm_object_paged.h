@@ -257,6 +257,15 @@ private:
     // and a hardware fault is left to the page table accessed bits.
     void UpdateOnAccessLocked(vm_page_t* page, uint pf_flags) TA_REQ(lock_);
 
+    // Marks |p|, this VMO's page at |offset|, dirty, taking it out of any writeback in flight, and,
+    // if it is one of the pager's pages, moves it to the Dirty queue, where the evictor does not
+    // look. The Dirty case of upstream's VmCowPages::UpdateDirtyStateLocked.
+    void MarkPageDirtyLocked(vm_page_t* p, uint64_t offset) TA_REQ(lock_);
+    // Marks |p|, this VMO's page at |offset|, clean, and, if it is one of the pager's pages, moves
+    // it back to the newest pager backed queue. The Clean case of upstream's
+    // VmCowPages::UpdateDirtyStateLocked.
+    void MarkPageCleanLocked(vm_page_t* p, uint64_t offset) TA_REQ(lock_);
+
     // Upstream's has_pager_backlinks_locked(): whether this VMO's own pages are the pager's, which
     // upstream keeps out of zero page de-duplication. Upstream keeps a detached source, where this
     // tree clears page_source_, so a detached VMO still counts. A clone of a pager-backed VMO holds

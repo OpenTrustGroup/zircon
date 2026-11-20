@@ -521,7 +521,7 @@ zx_status_t VmObjectPaged::DirtyPages(uint64_t offset, uint64_t len) {
                 for (uint64_t done = fill_start; done < off; done += PAGE_SIZE) {
                     vm_page_t* dirty_page = page_list_.GetPage(done);
                     if (dirty_page) {
-                        dirty_page->flags |= VM_PAGE_PAGER_DIRTY;
+                        MarkPageDirtyLocked(dirty_page, done);
                     }
                 }
                 // Tell the source, as the loop below would have. A retry finds these pages
@@ -550,7 +550,9 @@ zx_status_t VmObjectPaged::DirtyPages(uint64_t offset, uint64_t len) {
         }
     };
     page_list_.ForEveryPageInRange(
-        [&new_dirty_start, &new_dirty_len, &flush_new_dirty](VmPageOrMarker* slot, uint64_t off) {
+        [&new_dirty_start, &new_dirty_len, &flush_new_dirty, this](VmPageOrMarker* slot,
+                                                                   uint64_t off)
+            TA_NO_THREAD_SAFETY_ANALYSIS {
             if (off != new_dirty_start + new_dirty_len) {
                 flush_new_dirty();
                 new_dirty_start = off;
@@ -567,8 +569,7 @@ zx_status_t VmObjectPaged::DirtyPages(uint64_t offset, uint64_t len) {
             // because clearing VM_PAGE_PAGER_CLEANING below takes it out of the
             // writeback in flight. Otherwise the matching WritebackEnd would clean it
             // and the write that raised this dirty request would be lost.
-            p->flags |= VM_PAGE_PAGER_DIRTY;
-            p->flags = static_cast<uint8_t>(p->flags & ~VM_PAGE_PAGER_CLEANING);
+            MarkPageDirtyLocked(p, off);
             new_dirty_len += PAGE_SIZE;
             return ZX_ERR_NEXT;
         },
@@ -830,6 +831,8 @@ zx_status_t VmObjectPaged::WritebackBegin(uint64_t offset, uint64_t len) {
     page_list_.ForEveryPageInRange(
         [](VmPageOrMarker* slot, uint64_t off) {
             if (slot->IsPage() && (slot->Page()->flags & VM_PAGE_PAGER_DIRTY)) {
+                // AwaitingClean stays in the Dirty queue, as upstream asserts.
+                DEBUG_ASSERT(pmm_page_queues().DebugPageIsPagerBackedDirty(slot->Page()));
                 slot->Page()->flags |= VM_PAGE_PAGER_CLEANING;
             }
             return ZX_ERR_NEXT;
@@ -869,11 +872,9 @@ zx_status_t VmObjectPaged::WritebackEnd(uint64_t offset, uint64_t len) {
 
     // Transition pages from CLEANING to Clean.
     page_list_.ForEveryPageInRange(
-        [](VmPageOrMarker* slot, uint64_t off) {
+        [this](VmPageOrMarker* slot, uint64_t off) TA_NO_THREAD_SAFETY_ANALYSIS {
             if (slot->IsPage() && (slot->Page()->flags & VM_PAGE_PAGER_CLEANING)) {
-                vm_page_t* p = slot->Page();
-                p->flags = static_cast<uint8_t>(p->flags & ~VM_PAGE_PAGER_DIRTY);
-                p->flags = static_cast<uint8_t>(p->flags & ~VM_PAGE_PAGER_CLEANING);
+                MarkPageCleanLocked(slot->Page(), off);
             }
             return ZX_ERR_NEXT;
         },
@@ -1251,10 +1252,13 @@ bool VmObjectPaged::RemovePageForEviction(vm_page_t* page, uint64_t offset,
         return false;
     }
 
-    // A dirty page cannot be evicted; it must be written back first. As with pinned pages above,
-    // move it off the eviction-queue tail so the loop advances (the 2018 port has no separate dirty
-    // queue to hold such pages out of the eviction path).
+    // A dirty page cannot be evicted; it must be written back first. A page moves to the Dirty
+    // queue, which the evictor does not peek, as it is dirtied, so the evictor finds one here only
+    // if it was dirtied between the peek and this VMO's lock. Marking it accessed does nothing to
+    // a page in the Dirty queue, but would still move the eviction loop on should a dirty page
+    // ever be left in the queues it peeks.
     if (page->flags & VM_PAGE_PAGER_DIRTY) {
+        DEBUG_ASSERT(pmm_page_queues().DebugPageIsPagerBackedDirty(page));
         pmm_page_queues().MarkAccessed(page);
         return false;
     }
@@ -1575,6 +1579,30 @@ void VmObjectPaged::UpdateOnAccessLocked(vm_page_t* page, uint pf_flags) {
     pmm_page_queues().MarkAccessed(page);
 }
 
+void VmObjectPaged::MarkPageDirtyLocked(vm_page_t* p, uint64_t offset) {
+    DEBUG_ASSERT(IS_PAGE_ALIGNED(offset));
+    const bool was_dirty = (p->flags & VM_PAGE_PAGER_DIRTY) != 0;
+    p->flags |= VM_PAGE_PAGER_DIRTY;
+    p->flags = static_cast<uint8_t>(p->flags & ~VM_PAGE_PAGER_CLEANING);
+    // Only the pager's own pages are queued by dirty state. A page of an anonymous VMO or of a
+    // clone gets the flag too when it is written, but stays in the queue it is in. A page that was
+    // dirty already, AwaitingClean included, is in the Dirty queue already.
+    if (!was_dirty && is_source_preserving_page_content() &&
+        p->state == VM_PAGE_STATE_OBJECT) {
+        pmm_page_queues().MoveToPagerBackedDirty(p, this, offset);
+    }
+}
+
+void VmObjectPaged::MarkPageCleanLocked(vm_page_t* p, uint64_t offset) {
+    DEBUG_ASSERT(IS_PAGE_ALIGNED(offset));
+    p->flags = static_cast<uint8_t>(p->flags & ~(VM_PAGE_PAGER_DIRTY | VM_PAGE_PAGER_CLEANING));
+    // As upstream does, a page that has just been written back goes to the newest queue rather
+    // than back to the age it had before it was dirtied.
+    if (is_source_preserving_page_content() && p->state == VM_PAGE_STATE_OBJECT) {
+        pmm_page_queues().MoveToPagerBacked(p, this, offset);
+    }
+}
+
 // Looks up the page at the requested offset, faulting it in if requested and necessary.  If
 // this VMO has a parent and the requested page isn't found, the parent will be searched.
 //
@@ -1615,12 +1643,10 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
                     return status;
                 }
                 // Transition was synchronous (not expected for pager but supported by API)
-                p->flags |= VM_PAGE_PAGER_DIRTY;
-                p->flags = static_cast<uint8_t>(p->flags & ~VM_PAGE_PAGER_CLEANING);
+                MarkPageDirtyLocked(p, offset);
             } else {
                 // not a pager page or pager doesn't care, mark it dirty
-                p->flags |= VM_PAGE_PAGER_DIRTY;
-                p->flags = static_cast<uint8_t>(p->flags & ~VM_PAGE_PAGER_CLEANING);
+                MarkPageDirtyLocked(p, offset);
             }
         }
 
@@ -1685,7 +1711,7 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
         p = page_list_.GetPage(offset);
         DEBUG_ASSERT(p);
         if (is_source_preserving_page_content()) {
-            p->flags |= VM_PAGE_PAGER_DIRTY;
+            MarkPageDirtyLocked(p, offset);
         } else if (!page_source_ && (pf_flags & VMM_PF_FLAG_SW_FAULT) == 0 &&
                    !is_contiguous_ && !has_pager_backlinks_locked()) {
             // Like a fork of the zero page below, a page that replaces a marker on a hardware
@@ -1885,7 +1911,7 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
     // the dirty range enumeration relies on, that nothing beyond the boundary is clean. A pager
     // that traps dirty transitions has already allowed this one above.
     if (is_source_preserving_page_content() && offset >= supply_zero_offset_) {
-        p->flags |= VM_PAGE_PAGER_DIRTY;
+        MarkPageDirtyLocked(p, offset);
     }
 
     // other mappings may have covered this offset into the vmo, so unmap those ranges
@@ -2533,8 +2559,7 @@ zx_status_t VmObjectPaged::PrepareForWriteLocked(uint64_t offset, uint64_t len,
         if (!p) {
             continue;
         }
-        p->flags |= VM_PAGE_PAGER_DIRTY;
-        p->flags = static_cast<uint8_t>(p->flags & ~VM_PAGE_PAGER_CLEANING);
+        MarkPageDirtyLocked(p, off);
     }
     return ZX_OK;
 }
@@ -2587,8 +2612,10 @@ zx_status_t VmObjectPaged::ReadWriteInternal(uint64_t offset, size_t len, bool w
                 size_t tocopy = MIN(PAGE_SIZE - page_offset, len);
 
                 // fault in the page
+                // Look the page up by its own offset, as upstream does: what GetPageLocked records
+                // about the page, its place in the page queues included, is per page.
                 paddr_t pa;
-                status = GetPageLocked(src_offset,
+                status = GetPageLocked(ROUNDDOWN(src_offset, PAGE_SIZE),
                                        VMM_PF_FLAG_SW_FAULT | (write ? VMM_PF_FLAG_WRITE : 0),
                                        write ? DirtyTrackingAction::DirtyAllPagesOnWrite
                                              : DirtyTrackingAction::None,

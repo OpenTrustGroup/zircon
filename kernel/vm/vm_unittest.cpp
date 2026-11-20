@@ -1279,6 +1279,310 @@ static bool vmo_pager_clone_zero_fork_test() {
 
     END_TEST;
 }
+
+// Looks up |vmo|'s page at |offset| as a software fault would, so that it counts as an access, as
+// upstream's GetPageBlocking does in the tests below.
+static zx_status_t touch_page(VmObjectPaged* vmo, uint64_t offset) {
+    fbl::AutoLock guard(vmo->lock());
+    return vmo->GetPageLocked(offset, VMM_PF_FLAG_SW_FAULT, DirtyTrackingAction::None, nullptr,
+                              nullptr, nullptr, nullptr);
+}
+
+// Returns |vmo|'s committed page at |offset|, or null.
+static vm_page_t* lookup_page(VmObject* vmo, uint64_t offset) {
+    paddr_t pa = 0;
+    auto lookup_fn = [](void* context, size_t offset, size_t index, paddr_t pa) {
+        *static_cast<paddr_t*>(context) = pa;
+        return ZX_OK;
+    };
+    if (vmo->Lookup(offset, PAGE_SIZE, 0, lookup_fn, &pa) != ZX_OK) {
+        return nullptr;
+    }
+    return paddr_to_vm_page(pa);
+}
+
+// The following three tests are upstream's, from zircon/kernel/vm/unittests/vmo_unittest.cc.
+// RemovePageForEviction is VmObjectPaged's here rather than its VmCowPages', and a page it takes
+// is the caller's to free, as it is upstream.
+
+static bool vmo_dirty_pages_test() {
+    BEGIN_TEST;
+    AutoVmScannerDisable scanner_disable;
+
+    // Create a pager-backed VMO with a single page.
+    fbl::RefPtr<VmObjectPaged> vmo;
+    vm_page_t* page;
+    ASSERT_EQ(ZX_OK, vm_unittest::make_committed_pager_vmo(1, /*trap_dirty=*/true,
+                                                           /*resizable=*/false, &page, &vmo),
+              "");
+
+    // Newly created page should be in the first pager backed page queue.
+    size_t queue;
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBacked(page, &queue), "");
+    EXPECT_EQ(0u, queue, "");
+
+    // Rotate the queues and check the page moves.
+    pmm_page_queues().RotatePagerBackedQueues();
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBacked(page, &queue), "");
+    EXPECT_EQ(1u, queue, "");
+
+    // Accessing the page should move it back to the first queue.
+    EXPECT_EQ(ZX_OK, touch_page(vmo.get(), 0), "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBacked(page, &queue), "");
+    EXPECT_EQ(0u, queue, "");
+
+    // Now simulate a write to the page. This should move the page to the dirty queue.
+    ASSERT_EQ(ZX_OK, vmo->DirtyPages(0, PAGE_SIZE), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBacked(page), "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "");
+
+    // Should not be able to evict a dirty page.
+    ASSERT_FALSE(vmo->RemovePageForEviction(page, 0, VmObjectPaged::EvictionHintAction::Follow),
+                 "");
+
+    // Accessing the page again should not move the page out of the dirty queue.
+    EXPECT_EQ(ZX_OK, touch_page(vmo.get(), 0), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBacked(page), "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "");
+
+    END_TEST;
+}
+
+static bool vmo_dirty_pages_writeback_test() {
+    BEGIN_TEST;
+    AutoVmScannerDisable scanner_disable;
+
+    // Create a pager-backed VMO with a single page.
+    fbl::RefPtr<VmObjectPaged> vmo;
+    vm_page_t* page;
+    ASSERT_EQ(ZX_OK, vm_unittest::make_committed_pager_vmo(1, /*trap_dirty=*/true,
+                                                           /*resizable=*/false, &page, &vmo),
+              "");
+
+    // Newly created page should be in the first pager backed page queue.
+    size_t queue;
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBacked(page, &queue), "");
+    EXPECT_EQ(0u, queue, "");
+
+    // Now simulate a write to the page. This should move the page to the dirty queue.
+    ASSERT_EQ(ZX_OK, vmo->DirtyPages(0, PAGE_SIZE), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBacked(page), "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "");
+
+    // Should not be able to evict a dirty page.
+    ASSERT_FALSE(vmo->RemovePageForEviction(page, 0, VmObjectPaged::EvictionHintAction::Follow),
+                 "");
+
+    // Begin writeback on the page. This should still keep the page in the dirty queue.
+    ASSERT_EQ(ZX_OK, vmo->WritebackBegin(0, PAGE_SIZE), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBacked(page), "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "");
+
+    // Should not be able to evict a dirty page.
+    ASSERT_FALSE(vmo->RemovePageForEviction(page, 0, VmObjectPaged::EvictionHintAction::Follow),
+                 "");
+
+    // Accessing the page should not move the page out of the dirty queue either.
+    ASSERT_EQ(ZX_OK, touch_page(vmo.get(), 0), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBacked(page), "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "");
+
+    // Should not be able to evict a dirty page.
+    ASSERT_FALSE(vmo->RemovePageForEviction(page, 0, VmObjectPaged::EvictionHintAction::Follow),
+                 "");
+
+    // End writeback on the page. This should finally move the page out of the dirty queue.
+    ASSERT_EQ(ZX_OK, vmo->WritebackEnd(0, PAGE_SIZE), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBacked(page, &queue), "");
+    EXPECT_EQ(0u, queue, "");
+
+    // We should be able to rotate the page as usual.
+    pmm_page_queues().RotatePagerBackedQueues();
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBacked(page, &queue), "");
+    EXPECT_EQ(1u, queue, "");
+
+    // Another write moves the page back to the Dirty queue.
+    ASSERT_EQ(ZX_OK, vmo->DirtyPages(0, PAGE_SIZE), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBacked(page), "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "");
+
+    // Clean the page again, and try to evict it.
+    ASSERT_EQ(ZX_OK, vmo->WritebackBegin(0, PAGE_SIZE), "");
+    ASSERT_EQ(ZX_OK, vmo->WritebackEnd(0, PAGE_SIZE), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBacked(page, &queue), "");
+    EXPECT_EQ(0u, queue, "");
+
+    // We should now be able to evict the page.
+    ASSERT_TRUE(vmo->RemovePageForEviction(page, 0, VmObjectPaged::EvictionHintAction::Follow), "");
+    pmm_free_page(page);
+
+    END_TEST;
+}
+
+static bool vmo_dirty_pages_with_hints_test() {
+    BEGIN_TEST;
+    AutoVmScannerDisable scanner_disable;
+
+    // Create a pager-backed VMO with a single page.
+    fbl::RefPtr<VmObjectPaged> vmo;
+    vm_page_t* page;
+    ASSERT_EQ(ZX_OK, vm_unittest::make_committed_pager_vmo(1, /*trap_dirty=*/true,
+                                                           /*resizable=*/false, &page, &vmo),
+              "");
+
+    // Newly created page should be in the first pager backed page queue.
+    size_t queue;
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBacked(page, &queue), "");
+    EXPECT_EQ(0u, queue, "");
+
+    // Now simulate a write to the page. This should move the page to the dirty queue.
+    ASSERT_EQ(ZX_OK, vmo->DirtyPages(0, PAGE_SIZE), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBacked(page), "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "");
+
+    // Hint DontNeed on the page. It should remain in the dirty queue.
+    ASSERT_EQ(ZX_OK, vmo->HintRange(0, PAGE_SIZE, VmObject::EvictionHint::DontNeed), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBackedDontNeed(page), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBacked(page), "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "");
+
+    // Should not be able to evict a dirty page.
+    ASSERT_FALSE(vmo->RemovePageForEviction(page, 0, VmObjectPaged::EvictionHintAction::Follow),
+                 "");
+
+    // Hint AlwaysNeed on the page. It should remain in the dirty queue.
+    ASSERT_EQ(ZX_OK, vmo->HintRange(0, PAGE_SIZE, VmObject::EvictionHint::AlwaysNeed), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBacked(page), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBackedDontNeed(page), "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "");
+
+    // Clean the page.
+    ASSERT_EQ(ZX_OK, vmo->WritebackBegin(0, PAGE_SIZE), "");
+    ASSERT_EQ(ZX_OK, vmo->WritebackEnd(0, PAGE_SIZE), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBacked(page, &queue), "");
+    EXPECT_EQ(0u, queue, "");
+
+    // Eviction should fail still because we hinted AlwaysNeed previously.
+    ASSERT_FALSE(vmo->RemovePageForEviction(page, 0, VmObjectPaged::EvictionHintAction::Follow),
+                 "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBacked(page, &queue), "");
+    EXPECT_EQ(0u, queue, "");
+
+    // Eviction should succeed if we ignore the hint.
+    ASSERT_TRUE(vmo->RemovePageForEviction(page, 0, VmObjectPaged::EvictionHintAction::Ignore), "");
+    pmm_free_page(page);
+
+    // Reset the vmo and retry some of the same actions as before, this time dirtying
+    // the page *after* hinting.
+    vmo.reset();
+
+    ASSERT_EQ(ZX_OK, vm_unittest::make_committed_pager_vmo(1, /*trap_dirty=*/true,
+                                                           /*resizable=*/false, &page, &vmo),
+              "");
+
+    // Newly created page should be in the first pager backed page queue.
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBacked(page, &queue), "");
+    EXPECT_EQ(0u, queue, "");
+
+    // Hint DontNeed on the page. This should move the page to the DontNeed queue.
+    ASSERT_EQ(ZX_OK, vmo->HintRange(0, PAGE_SIZE, VmObject::EvictionHint::DontNeed), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBacked(page), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBackedDontNeed(page), "");
+
+    // Write to the page now. This should move it to the dirty queue.
+    ASSERT_EQ(ZX_OK, vmo->DirtyPages(0, PAGE_SIZE), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBacked(page), "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBackedDontNeed(page), "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "");
+
+    // Should not be able to evict a dirty page.
+    ASSERT_FALSE(vmo->RemovePageForEviction(page, 0, VmObjectPaged::EvictionHintAction::Follow),
+                 "");
+
+    END_TEST;
+}
+
+// Tests the ways this tree dirties a page that upstream's tests above do not reach. A write that
+// replaces a zero marker, and a write past the boundary up to which the pager supplies content,
+// both commit a page that starts out dirty, and it goes to the Dirty queue. A write to an
+// anonymous VMO, and a write through a clone of a pager-backed VMO, also set the page's dirty
+// flag, but those pages are not the pager's and stay out of the Dirty queue, and the clone's
+// parent keeps its page clean.
+static bool vmo_dirty_queue_placement_test() {
+    BEGIN_TEST;
+    AutoVmScannerDisable scanner_disable;
+
+    // A resizable pager-backed VMO whose first page is a zero marker the pager supplied.
+    fbl::RefPtr<VmObjectPaged> vmo;
+    ASSERT_EQ(ZX_OK, vm_unittest::make_uncommitted_pager_vmo(1, /*trap_dirty=*/false,
+                                                             /*resizable=*/true, &vmo),
+              "");
+    fbl::RefPtr<VmObject> aux;
+    ASSERT_EQ(ZX_OK, VmObjectPaged::Create(PMM_ALLOC_FLAG_ANY, PAGE_SIZE, &aux), "");
+    VmPageSpliceList splice;
+    ASSERT_EQ(ZX_OK, aux->TakePages(0, PAGE_SIZE, &splice), "");
+    ASSERT_EQ(ZX_OK, vmo->SupplyPages(0, PAGE_SIZE, &splice), "");
+
+    // A write over the marker.
+    const uint8_t data = 0xa5;
+    ASSERT_EQ(ZX_OK, vmo->Write(&data, 0, sizeof(data)), "writing over the marker");
+    vm_page_t* page = lookup_page(vmo.get(), 0);
+    ASSERT_NONNULL(page, "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "a marker written is dirty");
+
+    // Grow the VMO and write past the end of what the pager supplied.
+    ASSERT_EQ(ZX_OK, vmo->Resize(2 * PAGE_SIZE), "");
+    ASSERT_EQ(ZX_OK, vmo->Write(&data, PAGE_SIZE, sizeof(data)), "writing past the boundary");
+    page = lookup_page(vmo.get(), PAGE_SIZE);
+    ASSERT_NONNULL(page, "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "a page past it is dirty");
+
+    // A write to a page the pager supplied, at an offset inside the page rather than at its start.
+    fbl::RefPtr<VmObjectPaged> supplied;
+    vm_page_t* supplied_page;
+    ASSERT_EQ(ZX_OK, vm_unittest::make_committed_pager_vmo(1, /*trap_dirty=*/false,
+                                                           /*resizable=*/false, &supplied_page,
+                                                           &supplied),
+              "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBacked(supplied_page),
+                "a supplied page is clean");
+    ASSERT_EQ(ZX_OK, supplied->Write(&data, 1, sizeof(data)), "writing inside a supplied page");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBackedDirty(supplied_page),
+                "a supplied page written is dirty");
+
+    // An anonymous VMO's page.
+    fbl::RefPtr<VmObject> anon;
+    ASSERT_EQ(ZX_OK, VmObjectPaged::Create(PMM_ALLOC_FLAG_ANY, PAGE_SIZE, &anon), "");
+    ASSERT_EQ(ZX_OK, anon->Write(&data, 0, sizeof(data)), "writing an anonymous vmo");
+    page = lookup_page(anon.get(), 0);
+    ASSERT_NONNULL(page, "");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "anonymous is not queued");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsAnyUnswappable(page), "anonymous is unswappable");
+
+    // A clone of a pager-backed VMO, written over a clean page of its parent.
+    fbl::RefPtr<VmObjectPaged> parent;
+    vm_page_t* parent_page;
+    ASSERT_EQ(ZX_OK, vm_unittest::make_committed_pager_vmo(1, /*trap_dirty=*/false,
+                                                           /*resizable=*/false, &parent_page,
+                                                           &parent),
+              "");
+    fbl::RefPtr<VmObject> clone;
+    ASSERT_EQ(ZX_OK, parent->CloneCOW(0, PAGE_SIZE, false, &clone), "");
+    ASSERT_EQ(ZX_OK, clone->Write(&data, 0, sizeof(data)), "writing the clone");
+    page = lookup_page(clone.get(), 0);
+    ASSERT_NONNULL(page, "");
+    EXPECT_NE(parent_page, page, "the write forked the page into the clone");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "a fork is not queued");
+    EXPECT_FALSE(pmm_page_queues().DebugPageIsPagerBackedDirty(parent_page), "");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBacked(parent_page), "the parent stays clean");
+
+    END_TEST;
+}
 #endif  // WITH_USER_PAGER
 
 // TODO(ZX-1431): The ARM code's error codes are always ZX_ERR_INTERNAL, so
@@ -1399,6 +1703,10 @@ VM_UNITTEST(vmo_zero_fork_queue_test)
 VM_UNITTEST(vmo_detach_closes_source_test)
 VM_UNITTEST(vmo_lookup_marks_accessed_test)
 VM_UNITTEST(vmo_pager_clone_zero_fork_test)
+VM_UNITTEST(vmo_dirty_pages_test)
+VM_UNITTEST(vmo_dirty_pages_writeback_test)
+VM_UNITTEST(vmo_dirty_pages_with_hints_test)
+VM_UNITTEST(vmo_dirty_queue_placement_test)
 #endif
 VM_UNITTEST(arch_noncontiguous_map)
 // Uncomment for debugging

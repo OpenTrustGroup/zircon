@@ -906,9 +906,16 @@ void PageQueues::MoveToUnswappableZeroFork(vm_page_t* page, VmObjectPaged* objec
   MoveToQueueBacklinkLocked(page, object, page_offset, PageQueueUnswappableZeroFork);
 }
 
-// The two zero-fork operations above are now live against the VmObjectPaged a 2018 backlink
-// points at; the snapshot below still preserves them as upstream has them. The dirty tracking
-// operations remain cut.
+void PageQueues::MoveToPagerBackedDirty(vm_page_t* page, VmObjectPaged* object,
+                                        uint64_t page_offset) {
+  Guard<CriticalMutex> guard{&lock_};
+  DEBUG_ASSERT(object);
+  MoveToQueueBacklinkLocked(page, object, page_offset, PageQueuePagerBackedDirty);
+}
+
+// The two zero-fork operations and MoveToPagerBackedDirty above are now live against the
+// VmObjectPaged a 2018 backlink points at; the snapshot below still preserves them as upstream has
+// them. SetPagerBackedDirty stays cut, since a page here always joins its VMO clean.
 // [PORT-BLOCKED] Dirty-tracking and zero-fork queue operations depend on VmCowPages
 // dirty/zero-fork APIs absent in 2018. Their queue enum slots remain, but these
 // public operations are cut for this stage (see page_queues.h).

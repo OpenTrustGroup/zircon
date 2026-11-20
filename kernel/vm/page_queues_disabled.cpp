@@ -49,6 +49,13 @@ void PageQueues::MoveToPagerBackedDontNeed(vm_page_t* page) {}
 
 void PageQueues::MarkAccessed(vm_page_t* page) {}
 
+void PageQueues::MoveToPagerBacked(vm_page_t* page, VmObjectPaged* object, uint64_t page_offset) {}
+
+void PageQueues::MoveToPagerBackedDirty(vm_page_t* page, VmObjectPaged* object,
+                                        uint64_t page_offset) {}
+
+bool PageQueues::DebugPageIsPagerBackedDirty(const vm_page_t* page) const { return false; }
+
 // Same singleton style as page_queues.cpp, so the accessor stays a plain load
 // rather than gaining a guard variable.
 namespace {

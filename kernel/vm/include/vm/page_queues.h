@@ -145,10 +145,16 @@ class PageQueues {
   // Moves page from whichever queue it is currently in, to the unswappable zero forked queue. Same
   // rules for back pointers apply as for SetPagerBacked.
   void MoveToUnswappableZeroFork(vm_page_t* page, VmObjectPaged* object, uint64_t page_offset);
+  // Moves page from whichever queue it is currently in, to the Dirty pager backed queue. The
+  // object back reference information must have already been set by a previous call to
+  // SetPagerBacked or MoveToPagerBacked. Same rules on keeping the back reference up to date as
+  // given in SetPagerBacked apply.
+  void MoveToPagerBackedDirty(vm_page_t* page, VmObjectPaged* object, uint64_t page_offset);
 
-  // The two zero-fork operations above are now live, taking the VmObjectPaged a 2018 backlink
-  // points at; the snapshot below still preserves them as upstream declares them. The dirty
-  // tracking operations remain cut.
+  // The two zero-fork operations and MoveToPagerBackedDirty above are now live, taking the
+  // VmObjectPaged a 2018 backlink points at; the snapshot below still preserves them as upstream
+  // declares them. SetPagerBackedDirty stays cut: a page here always joins its VMO clean and is
+  // moved to the Dirty queue when it is dirtied.
   // [PORT-BLOCKED] Dirty-tracking and zero-fork queue ops depend on VmCowPages
   // dirty/zero-fork APIs that 2018 lacks; the queue slots remain (see PageQueue
   // enum) but their public operations are cut for this inert stage. Stage 3+
