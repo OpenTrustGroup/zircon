@@ -24,7 +24,9 @@
 #include "test_thread.h"
 #include "userpager.h"
 
+__BEGIN_CDECLS
 __WEAK extern zx_handle_t get_root_resource(void);
+__END_CDECLS
 
 namespace pager_tests {
 
@@ -501,6 +503,70 @@ TEST(PagerLocal, MappingOutlivesHandleRefaults) {
   ASSERT_TRUE(t.WaitForCrash(addr, ZX_ERR_BAD_STATE));
 
   ASSERT_OK(zx::vmar::root_self().unmap(addr, page_size));
+}
+
+// Tests that a page written through a pager-backed VMO stays through a reclaim of all evictable
+// memory, and that once the pager has written it back, the next reclaim evicts it. A second VMO
+// with a clean page shows when the first reclaim has run. Eviction runs only with the root
+// resource, so this runs under userboot core-tests.
+TEST(PagerLocal, DirtyPageSurvivesReclaim) {
+  // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
+  if (!&get_root_resource) {
+    printf("Root resource not available, skipping\n");
+    return;
+  }
+
+  zx::pager pager;
+  ASSERT_OK(zx::pager::create(0, &pager));
+  zx::port port;
+  ASSERT_OK(zx::port::create(0, &port));
+
+  const uint64_t page_size = zx_system_get_page_size();
+  zx::vmo vmo;
+  ASSERT_OK(zx_pager_create_vmo(pager.get(), 0, port.get(), 0, page_size,
+                                vmo.reset_and_get_address()));
+  zx::vmo sentinel;
+  ASSERT_OK(zx_pager_create_vmo(pager.get(), 0, port.get(), 1, page_size,
+                                sentinel.reset_and_get_address()));
+
+  const uint64_t data = 0x292;
+  zx::vmo aux;
+  ASSERT_OK(zx::vmo::create(page_size, 0, &aux));
+  ASSERT_OK(aux.write(&data, 0, sizeof(data)));
+  ASSERT_OK(pager.supply_pages(vmo, 0, page_size, aux, 0));
+  ASSERT_OK(zx::vmo::create(page_size, 0, &aux));
+  ASSERT_OK(aux.write(&data, 0, sizeof(data)));
+  ASSERT_OK(pager.supply_pages(sentinel, 0, page_size, aux, 0));
+
+  // Dirty the first VMO's page.
+  ASSERT_OK(vmo.write(&data, 0, sizeof(data)));
+
+  constexpr char kRotate[] = "scanner rotate_queue";
+  constexpr char kReclaimAll[] = "scanner reclaim_all";
+  auto reclaim_all = [&]() {
+    // Age the pages enough to be eligible for eviction, then reclaim.
+    for (int i = 0; i < 3; i++) {
+      ASSERT_OK(zx_debug_send_command(get_root_resource(), kRotate, strlen(kRotate)));
+    }
+    ASSERT_OK(zx_debug_send_command(get_root_resource(), kReclaimAll, strlen(kReclaimAll)));
+  };
+
+  reclaim_all();
+  // Eviction is asynchronous. Poll until the clean page is gone, relying on the test timeout if it
+  // never is.
+  while (CommittedBytes(sentinel) != 0) {
+    zx::nanosleep(zx::deadline_after(zx::msec(50)));
+  }
+  // The dirty page stays.
+  EXPECT_EQ(page_size, CommittedBytes(vmo));
+
+  // Write the page back, and it can be evicted.
+  ASSERT_OK(pager.op_range(ZX_PAGER_OP_WRITEBACK_BEGIN, vmo, 0, page_size, 0));
+  ASSERT_OK(pager.op_range(ZX_PAGER_OP_WRITEBACK_END, vmo, 0, page_size, 0));
+  reclaim_all();
+  while (CommittedBytes(vmo) != 0) {
+    zx::nanosleep(zx::deadline_after(zx::msec(50)));
+  }
 }
 
 }  // namespace pager_tests
