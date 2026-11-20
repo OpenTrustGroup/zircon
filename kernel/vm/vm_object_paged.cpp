@@ -112,11 +112,6 @@ VmObjectPaged::~VmObjectPaged() {
     if (page_source_) {
         page_source_->Close();
     }
-#if WITH_USER_PAGER
-    if (detached_page_source_) {
-        detached_page_source_->Close();
-    }
-#endif
 }
 
 zx_status_t VmObjectPaged::Create(uint32_t pmm_alloc_flags, uint64_t size, fbl::RefPtr<VmObject>* obj) {
@@ -290,12 +285,12 @@ zx_status_t VmObjectPaged::SupplyPages(uint64_t offset, uint64_t len, VmPageSpli
 
     fbl::AutoLock guard(&lock_);
 
-    if (zx_status_t status = CheckPageSourceLocked()) {
-        return status;
-    }
-
     if (!InRange(offset, len, size_)) {
         return ZX_ERR_OUT_OF_RANGE;
+    }
+
+    if (zx_status_t status = CheckPageSourceAttachedLocked()) {
+        return status;
     }
 
     uint64_t end = offset + len;
@@ -392,12 +387,12 @@ zx_status_t VmObjectPaged::FailPageRequests(uint64_t offset, uint64_t len, zx_st
         return ZX_ERR_OUT_OF_RANGE;
     }
 
-    // Treat fail requests after pager detach as no-ops in 2018.
     if (!page_source_) {
-        if (page_source_detached_) {
-            return ZX_OK;
-        }
         return ZX_ERR_NOT_SUPPORTED;
+    }
+    // As upstream, a detached VMO has no requests left to fail.
+    if (page_source_->is_detached()) {
+        return ZX_ERR_BAD_STATE;
     }
 
     page_source_->OnPagesFailed(offset, len, error_status);
@@ -415,12 +410,12 @@ zx_status_t VmObjectPaged::DirtyPages(uint64_t offset, uint64_t len) {
 
     fbl::AutoLock guard(&lock_);
 
-    if (zx_status_t status = CheckPageSourceLocked()) {
-        return status;
-    }
-
     if (!InRange(offset, len, size_)) {
         return ZX_ERR_OUT_OF_RANGE;
+    }
+
+    if (zx_status_t status = CheckPageSourceAttachedLocked()) {
+        return status;
     }
 
     if (!page_source_->ShouldTrapDirtyTransitions()) {
@@ -886,24 +881,16 @@ zx_status_t VmObjectPaged::WritebackEnd(uint64_t offset, uint64_t len) {
     return ZX_OK;
 }
 
-// Adapted from VmCowPages::DetachSourceLocked (upstream): detaches the page source
-// and records page_source_detached_ so subsequent decommits are rejected.
+// Adapted from VmCowPages::DetachSourceLocked (upstream): detaches the page source, which stays
+// with the VMO, as upstream's does, until the destructor closes it.
 void VmObjectPaged::DetachSource() {
     canary_.Assert();
 
     fbl::AutoLock guard(&lock_);
 
     if (page_source_) {
-        // Preserve detached state so future missing pages fail.
+        // A detached source fails every request for a missing page, so a later fault fails too.
         page_source_->Detach();
-#if WITH_USER_PAGER
-        // Upstream keeps the detached source and closes it when the VMO is destroyed, which is
-        // what releases the pager's proxy for this VMO. Keep it aside for the destructor.
-        detached_page_source_ = fbl::move(page_source_);
-        page_source_detached_ = true;
-#else
-        page_source_ = nullptr;
-#endif
         if (size_ > 0) {
             // Decommit pager-backed pages and tear down stale mappings.
             RangeChangeUpdateLocked(0, size_);
@@ -1218,11 +1205,10 @@ bool VmObjectPaged::RemovePageForEviction(vm_page_t* page, uint64_t offset,
 
     // Without a page source there is no way to bring the page back in, so it cannot be evicted.
     if (!page_source_) {
-        // The page's page-queue backlink points at this VMO, but this VMO is no longer pager-backed
-        // (its source was detached). Such a page can never be evicted, and leaving it in the
-        // pager-backed queue would make the evictor peek it forever without progress. Remove the
-        // stale backlink so the eviction loop can move on. This mirrors upstream, where detaching a
-        // page source frees the resident pages and thus removes them from the pager-backed queues.
+        // Only a VMO with a page source puts its pages in the pager-backed queues, and it keeps the
+        // source until it is destroyed, a detached one included, so a backlink to a VMO without one
+        // is stale. Leaving it in the pager-backed queue would make the evictor peek it forever
+        // without progress, so remove it and let the eviction loop move on.
         // Only dequeue while the page still backlinks to this VMO, so a page racily reassigned to
         // another VMO between the peek and here is never wrongly removed from its new owner's queue.
         if (page->object.get_object() == this) {
@@ -1841,10 +1827,6 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
         return status;
     }
 
-    if (page_source_detached_ && offset < supply_zero_offset_) {
-        return ZX_ERR_BAD_STATE;
-    }
-
     // if we're read faulting, we don't already have a page, and the parent doesn't have it,
     // return the single global zero page
     if ((pf_flags & VMM_PF_FLAG_WRITE) == 0) {
@@ -1976,10 +1958,6 @@ zx_status_t VmObjectPaged::CommitRange(uint64_t offset, uint64_t len, uint64_t* 
         o = ROUNDDOWN(o, PAGE_SIZE);
 
         if (page_source_ == nullptr) {
-            if (page_source_detached_) {
-                return ZX_ERR_BAD_STATE;
-            }
-
             // Use the original 2018 pre-allocation path for non-pager VMOs.
             size_t count = 0;
             uint64_t expected_next_off = o;

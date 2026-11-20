@@ -257,6 +257,11 @@ class PageSource : public fbl::RefCounted<PageSource> {
 
   void Dump() const;
 
+  bool is_detached() const {
+    Guard<Mutex> guard{&page_source_mtx_};
+    return detached_;
+  }
+
  protected:
   // destructor should only be invoked from RefPtr
   virtual ~PageSource();

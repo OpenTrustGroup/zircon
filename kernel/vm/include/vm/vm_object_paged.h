@@ -55,8 +55,8 @@ public:
     bool is_pager_backed() const override
         TA_NO_THREAD_SAFETY_ANALYSIS {
 #if WITH_USER_PAGER
-        // Treat detached pager-backed VMOs as pager-backed for clone faults.
-        return page_source_ || page_source_detached_ || (parent_ && parent_->is_pager_backed());
+        // A detached VMO keeps its page source, so it stays pager-backed, as upstream's does.
+        return page_source_ || (parent_ && parent_->is_pager_backed());
 #else
         // Only the pager gives a VMO a page source, so nothing is pager-backed without it, and a
         // fault need not walk up the clone chain to learn that at every level.
@@ -267,11 +267,10 @@ private:
     void MarkPageCleanLocked(vm_page_t* p, uint64_t offset) TA_REQ(lock_);
 
     // Upstream's has_pager_backlinks_locked(): whether this VMO's own pages are the pager's, which
-    // upstream keeps out of zero page de-duplication. Upstream keeps a detached source, where this
-    // tree clears page_source_, so a detached VMO still counts. A clone of a pager-backed VMO holds
-    // no source and does not; its pages are its own.
+    // upstream keeps out of zero page de-duplication. A detached VMO keeps its source and still
+    // counts. A clone of a pager-backed VMO holds no source and does not; its pages are its own.
     bool has_pager_backlinks_locked() const TA_REQ(lock_) {
-        return is_source_preserving_page_content() || page_source_detached_;
+        return is_source_preserving_page_content();
     }
 
     // Upstream's is_source_preserving_page_content(). A content-preserving source (the user
@@ -290,11 +289,18 @@ private:
     // safe under lock_.
     fbl::RefPtr<PageSource> GetRootPageSourceLocked() const TA_REQ(lock_);
 
-    // The pager operations act on the page source, and a detached VMO has none left: this tree
-    // clears page_source_ on detach, where upstream keeps a detached source around. Returns
-    // ZX_ERR_BAD_STATE then, for the operation to fail with.
+    // The pager operations act on the page source, so a VMO without one answers them with
+    // ZX_ERR_BAD_STATE. A detached VMO keeps its source, as upstream's does, so that writeback and
+    // dirty range queries still work on the pages a detach leaves behind; the operations that need
+    // the pager itself check CheckPageSourceAttachedLocked instead.
     zx_status_t CheckPageSourceLocked() const TA_REQ(lock_) {
         return page_source_ ? ZX_OK : ZX_ERR_BAD_STATE;
+    }
+
+    // Supplying, dirtying and failing a range need a pager to act for, so as upstream they answer
+    // ZX_ERR_BAD_STATE once the VMO has been detached, as well as on a VMO without a page source.
+    zx_status_t CheckPageSourceAttachedLocked() const TA_REQ(lock_) {
+        return page_source_ && !page_source_->is_detached() ? ZX_OK : ZX_ERR_BAD_STATE;
     }
 
     // members
@@ -318,16 +324,6 @@ private:
 
     // Pager members.
     fbl::RefPtr<PageSource> page_source_;
-#if WITH_USER_PAGER
-    bool page_source_detached_ TA_GUARDED(lock_) = false;
-    // The source page_source_ held before a detach, kept only so that the destructor can close
-    // it. Upstream keeps the source itself and marks it detached; this tree clears page_source_
-    // so that nothing reaches a detached source by mistake.
-    fbl::RefPtr<PageSource> detached_page_source_;
-#else
-    // Without the pager no VMO has a page source, so none is ever detached.
-    static constexpr bool page_source_detached_ = false;
-#endif
     // For a content-preserving source, the offset from which the kernel supplies zeroes instead
     // of asking the pager. It starts at the size, so nothing is implicitly zero to begin with,
     // and is clipped down when the VMO shrinks. A grow deliberately leaves it behind: the range
