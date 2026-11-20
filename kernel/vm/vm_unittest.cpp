@@ -1146,6 +1146,33 @@ static bool vmo_detach_closes_source_test() {
     END_TEST;
 }
 
+// Tests that a lookup that would fault in a missing page of a pager-backed VMO fails, rather than
+// asking the pager with no request to wait on, as the hypervisor's lookups of guest memory would.
+// The same holds through a clone, whose lookup goes on to the pager-backed parent.
+static bool vmo_lookup_missing_pager_page_test() {
+    BEGIN_TEST;
+    AutoVmScannerDisable scanner_disable;
+
+    fbl::RefPtr<VmObjectPaged> vmo;
+    ASSERT_EQ(ZX_OK, vm_unittest::make_uncommitted_pager_vmo(1, false, false, &vmo),
+              "creating a pager-backed vmo\n");
+    auto lookup_fn = [](void* context, size_t offset, size_t index, paddr_t pa) -> zx_status_t {
+        return ZX_OK;
+    };
+    EXPECT_NE(ZX_OK, vmo->Lookup(0, PAGE_SIZE, VMM_PF_FLAG_WRITE | VMM_PF_FLAG_SW_FAULT,
+                                 lookup_fn, nullptr),
+              "the lookup finds no page\n");
+    EXPECT_EQ(0u, vmo->AllocatedPages(), "nothing was committed\n");
+
+    fbl::RefPtr<VmObject> clone;
+    ASSERT_EQ(ZX_OK, vmo->CloneCOW(0, PAGE_SIZE, false, &clone), "cloning\n");
+    EXPECT_NE(ZX_OK, clone->Lookup(0, PAGE_SIZE, VMM_PF_FLAG_SW_FAULT, lookup_fn, nullptr),
+              "the clone's lookup finds no page\n");
+    EXPECT_EQ(0u, clone->AllocatedPages(), "nothing was committed in the clone\n");
+
+    END_TEST;
+}
+
 // Tests that a lookup through the kernel marks a pager-backed page accessed, as upstream's
 // UpdateOnAccessLocked does, so that a page the kernel keeps reading does not age out of the
 // page queues and get evicted while in use. A hardware fault is left to the page table
@@ -1750,6 +1777,7 @@ VM_UNITTEST(vmo_zero_scan_test)
 #if WITH_USER_PAGER
 VM_UNITTEST(vmo_zero_fork_queue_test)
 VM_UNITTEST(vmo_detach_closes_source_test)
+VM_UNITTEST(vmo_lookup_missing_pager_page_test)
 VM_UNITTEST(vmo_lookup_marks_accessed_test)
 VM_UNITTEST(vmo_pager_clone_zero_fork_test)
 VM_UNITTEST(vmo_dirty_pages_test)

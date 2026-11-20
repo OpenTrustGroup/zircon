@@ -1824,6 +1824,13 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
         return ZX_ERR_NOT_FOUND;
 
     if (page_source_ && offset < supply_zero_offset_) {
+        if (!page_request) {
+            // The caller cannot wait for the pager: a lookup, as the hypervisor's walk of guest
+            // memory does, or a mapping committed up front. Upstream always faults with a request
+            // to fill. Answer as if the pager had been asked: ZX_ERR_NOT_FOUND would make a clone
+            // reading through this VMO take the page for zeroes.
+            return ZX_ERR_SHOULD_WAIT;
+        }
         VmoDebugInfo vmo_debug_info = {
             .vmo_ptr = reinterpret_cast<uintptr_t>(this), .vmo_id = 0};
         zx_status_t status = page_source_->GetPage(offset, page_request->get(),
