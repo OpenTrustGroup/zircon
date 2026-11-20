@@ -895,6 +895,57 @@ static bool evictor_dont_need_pager_backed_test() {
   END_TEST;
 }
 
+// Tests that an eviction from an external target neither reads nor clears the one-shot target. The
+// OOM path evicts this way, so it can neither lose a target the console has set nor take one meant
+// for the eviction thread. Upstream's test of this name, added with EvictFromExternalTarget in
+// 9c16d2dba555, checks only that the one-shot target is unchanged, with random targets; this one
+// uses fixed ones and also checks what the external target evicts.
+static bool evictor_external_target_test() {
+  BEGIN_TEST;
+  AutoVmScannerDisable scanner_disable;
+
+  // Create a pager backed vmo to evict pages from.
+  fbl::RefPtr<VmObjectPaged> vmo;
+  static constexpr size_t kNumPages = 10;
+  ASSERT_EQ(ZX_OK, create_precommitted_pager_backed_vmo(kNumPages * PAGE_SIZE, &vmo), "");
+
+  // Promote the pages for eviction.
+  vmo->HintRange(0, kNumPages * PAGE_SIZE, VmObject::EvictionHint::DontNeed);
+
+  TestPmmNode node;
+  // Only evict from pager backed vmos.
+  node.evictor()->SetDiscardableEvictionsPercent(0);
+
+  auto preloaded = Evictor::EvictionTarget{
+      .pending = true,
+      .free_pages_target = 123,
+      .min_pages_to_free = 45,
+      .level = Evictor::EvictionLevel::OnlyOldest,
+  };
+  node.evictor()->SetOneShotEvictionTarget(preloaded);
+
+  auto counts = node.evictor()->EvictFromExternalTarget(Evictor::EvictionTarget{
+      .pending = true,
+      .free_pages_target = 0,
+      .min_pages_to_free = 5,
+      .level = Evictor::EvictionLevel::IncludeNewest,
+  });
+
+  // The external target was evicted to.
+  EXPECT_EQ(counts.discardable, 0u, "");
+  EXPECT_EQ(counts.pager_backed, 5u, "");
+  EXPECT_EQ(node.FreePages(), 5u, "");
+
+  // The one-shot target is still the one set above.
+  auto actual = node.GetOneShotEvictionTarget();
+  EXPECT_EQ(actual.pending, preloaded.pending, "");
+  EXPECT_EQ(actual.free_pages_target, preloaded.free_pages_target, "");
+  EXPECT_EQ(actual.min_pages_to_free, preloaded.min_pages_to_free, "");
+  EXPECT_EQ(actual.level, preloaded.level, "");
+
+  END_TEST;
+}
+
 UNITTEST_START_TESTCASE(evictor_tests)
 VM_UNITTEST(evictor_set_target_test)
 VM_UNITTEST(evictor_combine_targets_test)
@@ -909,6 +960,7 @@ VM_UNITTEST(evictor_continuous_test)
 VM_UNITTEST(evictor_continuous_combine_targets_test)
 VM_UNITTEST(evictor_continuous_repeated_test)
 VM_UNITTEST(evictor_dont_need_pager_backed_test)
+VM_UNITTEST(evictor_external_target_test)
 UNITTEST_END_TESTCASE(evictor_tests, "evictor", "Evictor tests");
 
 }  // namespace vm_unittest

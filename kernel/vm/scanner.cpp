@@ -292,8 +292,7 @@ int scanner_request_thread(void *) {
       target.free_pages_target = UINT64_MAX;
       target.level = Evictor::EvictionLevel::IncludeNewest;
       target.print_counts = print;
-      pmm_evictor().SetOneShotEvictionTarget(target);
-      pmm_evictor().EvictOneShotFromPreloadedTarget();
+      pmm_evictor().EvictFromExternalTarget(target);
       // [PORT-BLOCKED] Page table eviction and accessed bit harvesting are not ported.
       /*
       // To ensure any page table eviction that was set earlier actually occurs, force an accessed

@@ -103,6 +103,12 @@ class Evictor {
   // and aspace locks.
   EvictedPageCounts EvictOneShotFromPreloadedTarget();
 
+  // Evict from a user specified external |target| which is only used for this eviction attempt and
+  // does not interfere with the |one_shot_eviction_target_|. Ported from upstream 9c16d2dba555
+  // (F26). Here the OOM path and "scanner reclaim_all" use it, so that they share no target with
+  // "scanner reclaim" and the eviction thread.
+  EvictedPageCounts EvictFromExternalTarget(EvictionTarget target);
+
   // Performs a synchronous request to evict |min_mem_to_free| (in bytes). The return value is the
   // number of pages evicted. The |eviction_level| is a rough control that maps to how old a page
   // needs to be for being considered for eviction. This may acquire arbitrary vmo and aspace locks.
@@ -150,6 +156,9 @@ class Evictor {
   void DebugSetMinDiscardableAge(zx_time_t age);
 
   friend class vm_unittest::TestPmmNode;
+
+  // Helper for EvictOneShotFromPreloadedTarget and EvictFromExternalTarget.
+  EvictedPageCounts EvictFromTargetInternal(EvictionTarget target);
 
   // Evict until |min_pages_to_evict| have been evicted and there are at least |free_pages_target|
   // free pages on the system. Note that the eviction operation here is one-shot, i.e. as soon as

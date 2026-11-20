@@ -181,9 +181,11 @@ void Evictor::CombineOneShotEvictionTarget(EvictionTarget target) {
       one_shot_eviction_target_.print_counts || target.print_counts;
 }
 
-Evictor::EvictedPageCounts Evictor::EvictOneShotFromPreloadedTarget() {
-  EvictedPageCounts total_evicted_counts = {};
+Evictor::EvictedPageCounts Evictor::EvictFromExternalTarget(Evictor::EvictionTarget target) {
+  return EvictFromTargetInternal(target);
+}
 
+Evictor::EvictedPageCounts Evictor::EvictOneShotFromPreloadedTarget() {
   // Create a local copy of the eviction target to operate against.
   EvictionTarget target;
   {
@@ -191,6 +193,12 @@ Evictor::EvictedPageCounts Evictor::EvictOneShotFromPreloadedTarget() {
     target = one_shot_eviction_target_;
     one_shot_eviction_target_ = {};
   }
+  return EvictFromTargetInternal(target);
+}
+
+Evictor::EvictedPageCounts Evictor::EvictFromTargetInternal(Evictor::EvictionTarget target) {
+  EvictedPageCounts total_evicted_counts = {};
+
   if (!target.pending) {
     return total_evicted_counts;
   }
@@ -220,7 +228,9 @@ uint64_t Evictor::EvictOneShotSynchronous(uint64_t min_mem_to_free, EvictionLeve
   if (!IsEvictionEnabled()) {
     return 0;
   }
-  SetOneShotEvictionTarget(EvictionTarget{
+  // As the later upstream does, evict from a target of its own rather than through the shared
+  // one-shot target, which another caller could overwrite or take in the meantime.
+  auto evicted_counts = EvictFromExternalTarget(EvictionTarget{
       .pending = true,
       // No target free pages to get to. Evict based only on the min pages requested to evict.
       .free_pages_target = 0,
@@ -229,8 +239,6 @@ uint64_t Evictor::EvictOneShotSynchronous(uint64_t min_mem_to_free, EvictionLeve
       .level = eviction_level,
       .print_counts = (output == Output::Print),
   });
-
-  auto evicted_counts = EvictOneShotFromPreloadedTarget();
   return evicted_counts.pager_backed + evicted_counts.discardable;
 }
 

@@ -87,15 +87,18 @@ constexpr size_t kEvictionMarginPercent = 25;
 static size_t oom_evict(size_t shortfall_bytes, size_t redline_bytes) {
     const size_t free_target_bytes =
         redline_bytes + redline_bytes * kEvictionMarginPercent / 100;
-    pmm_evictor().SetOneShotEvictionTarget(Evictor::EvictionTarget{
-        .pending = true,
-        .free_pages_target = free_target_bytes / PAGE_SIZE,
-        .min_pages_to_free = shortfall_bytes / PAGE_SIZE,
-        .level = Evictor::EvictionLevel::IncludeNewest,
-        .print_counts = false,
-    });
+    // The target is this call's own. The one-shot target the console and
+    // the eviction thread share could be overwritten, or taken by them,
+    // between setting it here and evicting from it, which would leave the
+    // kill to cover a shortfall that eviction was meant to.
     const Evictor::EvictedPageCounts counts =
-        pmm_evictor().EvictOneShotFromPreloadedTarget();
+        pmm_evictor().EvictFromExternalTarget(Evictor::EvictionTarget{
+            .pending = true,
+            .free_pages_target = free_target_bytes / PAGE_SIZE,
+            .min_pages_to_free = shortfall_bytes / PAGE_SIZE,
+            .level = Evictor::EvictionLevel::IncludeNewest,
+            .print_counts = false,
+        });
     return (counts.pager_backed + counts.discardable) * PAGE_SIZE;
 }
 #else
