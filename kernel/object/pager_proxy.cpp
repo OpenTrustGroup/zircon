@@ -135,7 +135,27 @@ void PagerProxy::QueuePacketLocked(PageRequest* request) {
   // We can treat ZX_ERR_BAD_HANDLE as if the packet was queued
   // but the pager service never responds.
   // TODO: Bypass the port's max queued packet count to prevent ZX_ERR_SHOULD_WAIT
-  ASSERT(port_->Queue(&packet_, 0, 0) != ZX_ERR_SHOULD_WAIT);
+  zx_status_t status = port_->Queue(&packet_, 0, 0);
+  ASSERT(status != ZX_ERR_SHOULD_WAIT);
+  // Unlike upstream, do not treat a refusal as a queued packet. This tree's port answers
+  // ZX_ERR_BAD_STATE once its last handle has closed, and a refused packet is not on the port, so
+  // neither a read nor a cancel will ever give the slot back. Give it back here instead. A page
+  // request stays with the PageSource as one the pager never answered, so its waiters fail when the
+  // source detaches or the wait times out, unless the pager still supplies the pages through its
+  // VMO handle. The complete packet is what Free waits for before it breaks the cycle with the page
+  // source, so take it as delivered: OnClose or Free then let go of the source. OnPacketFreedLocked
+  // goes on to the next pending request, which the port refuses as well.
+  if (status != ZX_OK) {
+    if (request != &complete_request_) {
+      // Trace flow events require an enclosing duration.
+      VM_KTRACE_DURATION(1, "page_request_queue", offset, length);
+      VM_KTRACE_FLOW_END(1, "page_request_queue", reinterpret_cast<uintptr_t>(&packet_));
+    } else {
+      complete_pending_ = false;
+    }
+    active_request_ = nullptr;
+    packet_busy_ = false;
+  }
 }
 
 void PagerProxy::ClearAsyncRequest(PageRequest* request) {
@@ -287,6 +307,15 @@ void PagerProxy::Free(PortPacket* packet) {
       active_request_ = nullptr;
     }
     OnPacketFreedLocked();
+    // Queueing the next request can find the port closed and drop a complete packet that was
+    // waiting behind this one (see QueuePacketLocked). If the source has closed meanwhile, nothing
+    // else will come back to break the cycle, so do the delayed cleanup below now.
+    if (!complete_pending_ && page_source_closed_ && page_source_) {
+      if (!pager_dispatcher_closed_) {
+        self_ref = pager_->ReleaseProxy(this);
+      }
+      self_src = ktl::move(page_source_);
+    }
   } else {
     // Freeing the complete_request_ indicates we have completed a pending action that might have
     // been delaying cleanup.
@@ -313,7 +342,9 @@ void PagerProxy::OnPacketFreedLocked() {
   // new request will have become active yet.
   DEBUG_ASSERT(active_request_ == nullptr);
   packet_busy_ = false;
-  if (!pending_requests_.is_empty()) {
+  // A request the port refuses leaves the packet free again (see QueuePacketLocked), so keep going
+  // until one is queued or none is left.
+  while (!packet_busy_ && !pending_requests_.is_empty()) {
     QueuePacketLocked(pending_requests_.pop_front());
   }
 }

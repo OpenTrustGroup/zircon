@@ -24,13 +24,32 @@ namespace {
 constexpr uint64_t kKey = 0x317;
 
 struct PagerFixture {
+    // A test that stops early still has to close what it opened, or the dispatchers' destructors
+    // assert that their last handle was closed.
+    ~PagerFixture() {
+        vmo.reset();
+        if (pager) {
+            pager->on_zero_handles();
+            pager.reset();
+        }
+        if (port) {
+            if (!port_closed) {
+                port->on_zero_handles();
+            }
+            port.reset();
+        }
+    }
+
     fbl::RefPtr<PortDispatcher> port;
+    bool port_closed = false;
     fbl::RefPtr<PagerDispatcher> pager;
     fbl::RefPtr<VmObjectPaged> vmo;
 };
 
-// Builds a port, a pager and a one-page VMO backed by the pager, as zx_pager_create_vmo does.
-bool MakePagerVmo(PagerFixture* f) {
+// Builds a port, a pager and a VMO of |pages| pages backed by the pager, as zx_pager_create_vmo
+// does. If |src_out| is set, it gets a reference to the page source, for a test that raises page
+// requests itself.
+bool MakePagerVmo(PagerFixture* f, size_t pages = 1, fbl::RefPtr<PageSource>* src_out = nullptr) {
     BEGIN_TEST;
 
     fbl::RefPtr<Dispatcher> dispatcher;
@@ -42,12 +61,21 @@ bool MakePagerVmo(PagerFixture* f) {
 
     fbl::RefPtr<PageSource> src;
     ASSERT_EQ(ZX_OK, f->pager->CreateSource(f->port, kKey, 0, &src), "creating a page source");
-    ASSERT_EQ(ZX_OK, VmObjectPaged::CreateExternal(fbl::move(src), 0, PAGE_SIZE, &f->vmo),
+    if (src_out) {
+        *src_out = src;
+    }
+    ASSERT_EQ(ZX_OK, VmObjectPaged::CreateExternal(fbl::move(src), 0, pages * PAGE_SIZE, &f->vmo),
               "creating a pager-backed vmo");
     // The test's reference and the proxy's.
     EXPECT_EQ(2, f->port->ref_count_debug(), "the proxy holds the port");
 
     END_TEST;
+}
+
+// What closing the last handle to the port does.
+void ClosePort(PagerFixture* f) {
+    f->port->on_zero_handles();
+    f->port_closed = true;
 }
 
 // What closing the last handle to the pager does.
@@ -60,7 +88,9 @@ void ClosePager(PagerFixture* f) {
 bool ExpectProxyGone(PagerFixture* f) {
     BEGIN_TEST;
     EXPECT_EQ(1, f->port->ref_count_debug(), "the proxy is gone and has let go of the port");
-    f->port->on_zero_handles();
+    if (!f->port_closed) {
+        ClosePort(f);
+    }
     f->port.reset();
     END_TEST;
 }
@@ -123,10 +153,72 @@ bool close_port_with_complete_queued_test() {
     PagerFixture f;
     ASSERT_TRUE(MakePagerVmo(&f), "");
     f.vmo.reset();
-    f.port->on_zero_handles();
+    ClosePort(&f);
     EXPECT_EQ(1, f.port->ref_count_debug(), "freeing the packet let the proxy go");
     ClosePager(&f);
     f.port.reset();
+    END_TEST;
+}
+
+// The port closes before anything is queued on it, so it refuses the COMPLETE packet the VMO's
+// destruction sends. The proxy takes the packet as delivered rather than waiting for it forever.
+bool port_closed_first_test() {
+    BEGIN_TEST;
+    PagerFixture f;
+    ASSERT_TRUE(MakePagerVmo(&f), "");
+    ClosePort(&f);
+    f.vmo.reset();
+    ClosePager(&f);
+    ASSERT_TRUE(ExpectProxyGone(&f), "");
+    END_TEST;
+}
+
+// The port closes before a fault sends its read request, so the port refuses the request. The
+// proxy gives its packet slot back rather than holding it for a read that cannot come, and the
+// COMPLETE packet the VMO's destruction sends is refused and taken as delivered as well.
+bool page_request_after_port_closed_test() {
+    BEGIN_TEST;
+    PagerFixture f;
+    fbl::RefPtr<PageSource> src;
+    ASSERT_TRUE(MakePagerVmo(&f, 1, &src), "");
+    ClosePort(&f);
+    {
+        PageRequest request;
+        VmoDebugInfo vmo_debug_info = {};
+        EXPECT_EQ(ZX_ERR_SHOULD_WAIT, src->GetPage(0, &request, vmo_debug_info, nullptr, nullptr),
+                  "the read request goes to the pager");
+        // Destroying the VMO detaches the source, which fails the request.
+        f.vmo.reset();
+        src.reset();
+    }
+    ClosePager(&f);
+    ASSERT_TRUE(ExpectProxyGone(&f), "");
+    END_TEST;
+}
+
+// The port closes with one read request queued on it and another waiting behind it. Freeing the
+// first sends the second, which the closing port refuses; the proxy gives the slot back and the
+// close does not take the port's lock a second time.
+bool port_closed_with_requests_queued_test() {
+    BEGIN_TEST;
+    PagerFixture f;
+    fbl::RefPtr<PageSource> src;
+    ASSERT_TRUE(MakePagerVmo(&f, 2, &src), "");
+    {
+        PageRequest first;
+        PageRequest second;
+        VmoDebugInfo vmo_debug_info = {};
+        EXPECT_EQ(ZX_ERR_SHOULD_WAIT, src->GetPage(0, &first, vmo_debug_info, nullptr, nullptr),
+                  "the first read request is queued");
+        EXPECT_EQ(ZX_ERR_SHOULD_WAIT,
+                  src->GetPage(PAGE_SIZE, &second, vmo_debug_info, nullptr, nullptr),
+                  "the second read request waits behind it");
+        ClosePort(&f);
+        f.vmo.reset();
+        src.reset();
+    }
+    ClosePager(&f);
+    ASSERT_TRUE(ExpectProxyGone(&f), "");
     END_TEST;
 }
 
@@ -138,4 +230,7 @@ UNITTEST("destroy_then_close_pager", destroy_then_close_pager_test)
 UNITTEST("read_complete_then_close_pager", read_complete_then_close_pager_test)
 UNITTEST("close_pager_first", close_pager_first_test)
 UNITTEST("close_port_with_complete_queued", close_port_with_complete_queued_test)
+UNITTEST("port_closed_first", port_closed_first_test)
+UNITTEST("page_request_after_port_closed", page_request_after_port_closed_test)
+UNITTEST("port_closed_with_requests_queued", port_closed_with_requests_queued_test)
 UNITTEST_END_TESTCASE(pager_proxy_tests, "pager_proxy", "PagerProxy lifetime tests");
