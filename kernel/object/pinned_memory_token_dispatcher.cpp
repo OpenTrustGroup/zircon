@@ -31,7 +31,8 @@ zx_status_t PinnedMemoryTokenDispatcher::Create(fbl::RefPtr<BusTransactionInitia
     if (vmo->is_paged()) {
         // Commit the VMO range, in case it's not already committed, and pin the memory to
         // make sure it doesn't change from underneath us for the lifetime of the created PMT.
-        zx_status_t status = vmo->CommitRangePinned(offset, size);
+        zx_status_t status =
+            vmo->CommitRangePinned(offset, size, (perms & IOMMU_FLAG_PERM_WRITE) != 0);
         if (status != ZX_OK) {
             LTRACEF("vmo->CommitRangePinned failed: %d\n", status);
             return status;

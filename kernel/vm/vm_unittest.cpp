@@ -1060,7 +1060,7 @@ static bool vmo_zero_scan_test() {
 
     // A marker holds no page, so committing the range has to allocate a page for each
     // one again, and the range can then be pinned, as a BTI pin does.
-    status = vmo->CommitRangePinned(0, alloc_size);
+    status = vmo->CommitRangePinned(0, alloc_size, false);
     EXPECT_EQ(ZX_OK, status, "commit and pin over markers\n");
     EXPECT_EQ(alloc_pages, vmo->AllocatedPages(), "markers committed again\n");
     if (status == ZX_OK) {
@@ -1688,7 +1688,7 @@ static bool vmo_pinning_backlink_test() {
     EXPECT_EQ(static_cast<uint64_t>(PAGE_SIZE), pages[1]->object.get_page_offset(), "");
 
     // Pin the pages.
-    status = vmo->CommitRangePinned(0, 2 * PAGE_SIZE);
+    status = vmo->CommitRangePinned(0, 2 * PAGE_SIZE, false);
     ASSERT_EQ(ZX_OK, status, "");
 
     // Pages should be in the wired queue.
@@ -1721,7 +1721,7 @@ static bool vmo_pinning_backlink_test() {
 
 // Tests updating dirty state of pages while they are pinned. Ported from upstream's
 // vmo_pinning_dirty_state_test (01a10590aa9b, F27), where a pinned page stopped moving between
-// queues on its dirty and clean transitions; CommitRangePinned takes no write flag here.
+// queues on its dirty and clean transitions.
 static bool vmo_pinning_dirty_state_test() {
     BEGIN_TEST;
     // Disable the page scanner as this test would be flaky if our pages get evicted by someone
@@ -1739,7 +1739,7 @@ static bool vmo_pinning_dirty_state_test() {
     EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBacked(page), "");
 
     // Pin the page.
-    status = vmo->CommitRangePinned(0, PAGE_SIZE);
+    status = vmo->CommitRangePinned(0, PAGE_SIZE, false);
     ASSERT_EQ(ZX_OK, status, "");
 
     // Page should be in the wired queue.
@@ -1766,7 +1766,7 @@ static bool vmo_pinning_dirty_state_test() {
 
     // Pin for read, so that the dirty state is not changed. But since it is pinned, it should move
     // to the wired queue.
-    status = vmo->CommitRangePinned(0, PAGE_SIZE);
+    status = vmo->CommitRangePinned(0, PAGE_SIZE, false);
     ASSERT_EQ(ZX_OK, status, "");
     EXPECT_TRUE(pmm_page_queues().DebugPageIsWired(page), "");
 
@@ -1804,7 +1804,7 @@ static bool vmo_pinning_writeback_and_anonymous_test() {
                                                            /*resizable=*/false, &page, &vmo),
               "");
     ASSERT_EQ(ZX_OK, vmo->DirtyPages(0, PAGE_SIZE), "");
-    ASSERT_EQ(ZX_OK, vmo->CommitRangePinned(0, PAGE_SIZE), "");
+    ASSERT_EQ(ZX_OK, vmo->CommitRangePinned(0, PAGE_SIZE, false), "");
     EXPECT_TRUE(pmm_page_queues().DebugPageIsWired(page), "a dirty page pinned is wired");
 
     // A writeback begun while the page is pinned leaves it dirty, so its end cleans nothing.
@@ -1825,13 +1825,63 @@ static bool vmo_pinning_writeback_and_anonymous_test() {
     // An anonymous VMO's page.
     fbl::RefPtr<VmObject> anon;
     ASSERT_EQ(ZX_OK, VmObjectPaged::Create(PMM_ALLOC_FLAG_ANY, PAGE_SIZE, &anon), "");
-    ASSERT_EQ(ZX_OK, anon->CommitRangePinned(0, PAGE_SIZE), "");
+    ASSERT_EQ(ZX_OK, anon->CommitRangePinned(0, PAGE_SIZE, false), "");
     vm_page_t* anon_page = lookup_page(anon.get(), 0);
     ASSERT_NONNULL(anon_page, "");
     EXPECT_TRUE(pmm_page_queues().DebugPageIsWired(anon_page), "an anonymous page pinned is wired");
     anon->Unpin(0, PAGE_SIZE);
     EXPECT_TRUE(pmm_page_queues().DebugPageIsUnswappable(anon_page),
                 "and unswappable once unpinned");
+
+    END_TEST;
+}
+
+// Tests that a pin for writing dirties the pages of a pager-backed VMO once they are pinned, as
+// upstream has done since F8, and keeps them in the Wired queue until they are unpinned, while a
+// pin for reading leaves them clean. A pin of a clone forks its pages and leaves the parent's
+// pages clean. Trapping dirty transitions needs a real pager, so the userspace pager tests cover
+// that.
+static bool vmo_pin_for_write_test() {
+    BEGIN_TEST;
+    AutoVmScannerDisable scanner_disable;
+
+    fbl::RefPtr<VmObjectPaged> vmo;
+    vm_page_t* pages[2];
+    ASSERT_EQ(ZX_OK, vm_unittest::make_committed_pager_vmo(2, /*trap_dirty=*/false,
+                                                           /*resizable=*/false, pages, &vmo),
+              "");
+
+    // A pin for reading leaves the page clean.
+    ASSERT_EQ(ZX_OK, vmo->CommitRangePinned(0, PAGE_SIZE, false), "");
+    EXPECT_FALSE(pages[0]->flags & VM_PAGE_PAGER_DIRTY, "a read pin does not dirty");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsWired(pages[0]), "");
+    vmo->Unpin(0, PAGE_SIZE);
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBacked(pages[0]), "");
+
+    // A pin for writing dirties both pages and keeps them wired.
+    ASSERT_EQ(ZX_OK, vmo->CommitRangePinned(0, 2 * PAGE_SIZE, true), "");
+    for (vm_page_t* page : pages) {
+        EXPECT_TRUE(page->flags & VM_PAGE_PAGER_DIRTY, "a write pin dirties");
+        EXPECT_TRUE(pmm_page_queues().DebugPageIsWired(page), "and the page stays wired");
+    }
+    vmo->Unpin(0, 2 * PAGE_SIZE);
+    for (vm_page_t* page : pages) {
+        EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBackedDirty(page), "dirty once unpinned");
+    }
+
+    // A pin for writing of a clone forks the page into the clone, and the parent's stays clean.
+    fbl::RefPtr<VmObjectPaged> parent;
+    vm_page_t* parent_page;
+    ASSERT_EQ(ZX_OK, vm_unittest::make_committed_pager_vmo(1, /*trap_dirty=*/false,
+                                                           /*resizable=*/false, &parent_page,
+                                                           &parent),
+              "");
+    fbl::RefPtr<VmObject> clone;
+    ASSERT_EQ(ZX_OK, parent->CloneCOW(0, PAGE_SIZE, false, &clone), "");
+    ASSERT_EQ(ZX_OK, clone->CommitRangePinned(0, PAGE_SIZE, true), "");
+    EXPECT_FALSE(parent_page->flags & VM_PAGE_PAGER_DIRTY, "the parent stays clean");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsPagerBacked(parent_page), "");
+    clone->Unpin(0, PAGE_SIZE);
 
     END_TEST;
 }
@@ -1964,6 +2014,7 @@ VM_UNITTEST(vmo_dirty_queue_placement_test)
 VM_UNITTEST(vmo_pinning_backlink_test)
 VM_UNITTEST(vmo_pinning_dirty_state_test)
 VM_UNITTEST(vmo_pinning_writeback_and_anonymous_test)
+VM_UNITTEST(vmo_pin_for_write_test)
 VM_UNITTEST(page_queues_dirty_count_test)
 #endif
 VM_UNITTEST(arch_noncontiguous_map)

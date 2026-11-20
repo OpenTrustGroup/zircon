@@ -12,6 +12,7 @@
 #include <zircon/syscalls/object.h>
 
 #include <fbl/array.h>
+#include <fbl/auto_call.h>
 #include <fbl/type_support.h>
 #include <lib/zx/bti.h>
 #include <lib/zx/pmt.h>
@@ -928,5 +929,935 @@ TEST(PagerWriteback, ResolveDirtyRequestAfterDetach) {
   ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
 }
 
+
+// The tests below are upstream's tests of pinning a pager-backed VMO through a BTI, from
+// 4d21a3a590a9 and 08fb29481421, which came after F7: a pin for write dirties the pages, and a
+// pinned page stays dirty until it is unpinned. They check upstream's VMO modified state too, which
+// this tree does not have, so those checks are left out. They need the root resource for the dummy
+// IOMMU, so they run only under userboot.
+
+// Tests that pinning a page for read does not dirty it.
+TEST_WITH_AND_WITHOUT_TRAP_DIRTY(PinForRead, 0) {
+  // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
+  if (!&get_root_resource) {
+    printf("Root resource not available, skipping\n");
+    return;
+  }
+
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, create_option, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+
+  fbl::Array<uint8_t> expected(new uint8_t[zx_system_get_page_size()](),
+                               zx_system_get_page_size());
+  vmo->GenerateBufferContents(expected.get(), 1, 0);
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // Pin a page for read.
+  zx::handle iommu;
+  zx::bti bti;
+  zx::pmt pmt;
+  zx_iommu_desc_dummy_t desc;
+  ASSERT_OK(zx_iommu_create(get_root_resource(), ZX_IOMMU_TYPE_DUMMY, &desc, sizeof(desc),
+                            iommu.reset_and_get_address()));
+  ASSERT_OK(zx_bti_create(iommu.get(), 0, 0xdeadbeef, bti.reset_and_get_address()));
+  zx_paddr_t addr;
+  ASSERT_OK(bti.pin(ZX_BTI_PERM_READ, vmo->vmo(), 0, zx_system_get_page_size(), &addr, 1, &pmt));
+
+  auto unpin = fbl::MakeAutoCall([&pmt]() {
+    if (pmt) {
+      pmt.unpin();
+    }
+  });
+
+  // Verify contents and dirty ranges.
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // No more requests.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+}
+
+// Tests that pinning a page for write dirties it.
+TEST_WITH_AND_WITHOUT_TRAP_DIRTY(PinForWrite, 0) {
+  // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
+  if (!&get_root_resource) {
+    printf("Root resource not available, skipping\n");
+    return;
+  }
+
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, create_option, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+
+  fbl::Array<uint8_t> expected(new uint8_t[zx_system_get_page_size()](),
+                               zx_system_get_page_size());
+  vmo->GenerateBufferContents(expected.get(), 1, 0);
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // Pin a page for write.
+  zx::pmt pmt;
+  TestThread t([&pmt, vmo]() -> bool {
+    zx::handle iommu;
+    zx::bti bti;
+    zx_iommu_desc_dummy_t desc;
+    if (zx_iommu_create(get_root_resource(), ZX_IOMMU_TYPE_DUMMY, &desc, sizeof(desc),
+                        iommu.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    if (zx_bti_create(iommu.get(), 0, 0xdeadbeef, bti.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    zx_paddr_t addr;
+    return bti.pin(ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE, vmo->vmo(), 0, zx_system_get_page_size(),
+                   &addr, 1, &pmt) == ZX_OK;
+  });
+
+  auto unpin = fbl::MakeAutoCall([&pmt]() {
+    if (pmt) {
+      pmt.unpin();
+    }
+  });
+
+  ASSERT_TRUE(t.Start());
+
+  // If we're trapping dirty transitions, the pin will generate a DIRTY request.
+  if (create_option & ZX_VMO_TRAP_DIRTY) {
+    ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+    ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
+  }
+
+  ASSERT_TRUE(t.Wait());
+
+  // Verify contents and dirty ranges.
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  zx_vmo_dirty_range_t range = {.offset = 0, .length = 1, .options = 0};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // No more requests.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+}
+
+// Tests that a page cannot be marked clean while it is pinned.
+TEST_WITH_AND_WITHOUT_TRAP_DIRTY(PinnedWriteback, 0) {
+  // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
+  if (!&get_root_resource) {
+    printf("Root resource not available, skipping\n");
+    return;
+  }
+
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, create_option, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+
+  fbl::Array<uint8_t> expected(new uint8_t[zx_system_get_page_size()](),
+                               zx_system_get_page_size());
+  vmo->GenerateBufferContents(expected.get(), 1, 0);
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // Pin a page for write.
+  zx::pmt pmt;
+  TestThread t([&pmt, vmo]() -> bool {
+    zx::handle iommu;
+    zx::bti bti;
+    zx_iommu_desc_dummy_t desc;
+    if (zx_iommu_create(get_root_resource(), ZX_IOMMU_TYPE_DUMMY, &desc, sizeof(desc),
+                        iommu.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    if (zx_bti_create(iommu.get(), 0, 0xdeadbeef, bti.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    zx_paddr_t addr;
+    return bti.pin(ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE, vmo->vmo(), 0, zx_system_get_page_size(),
+                   &addr, 1, &pmt) == ZX_OK;
+  });
+
+  auto unpin = fbl::MakeAutoCall([&pmt]() {
+    if (pmt) {
+      pmt.unpin();
+    }
+  });
+
+  ASSERT_TRUE(t.Start());
+
+  // If we're trapping dirty transitions, the pin will generate a DIRTY request.
+  if (create_option & ZX_VMO_TRAP_DIRTY) {
+    ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+    ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
+  }
+
+  ASSERT_TRUE(t.Wait());
+
+  // Verify contents and dirty ranges.
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  zx_vmo_dirty_range_t range = {.offset = 0, .length = 1, .options = 0};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // Try to writeback the VMO. Since it is still pinned, this will be a no-op.
+  ASSERT_TRUE(pager.WritebackBeginPages(vmo, 0, 1));
+  ASSERT_TRUE(pager.WritebackEndPages(vmo, 0, 1));
+
+  // Verify contents and dirty ranges.
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // Unpin the VMO and attempt writeback again.
+  if (pmt) {
+    pmt.unpin();
+    pmt.reset();
+  }
+
+  ASSERT_TRUE(pager.WritebackBeginPages(vmo, 0, 1));
+  ASSERT_TRUE(pager.WritebackEndPages(vmo, 0, 1));
+
+  // The VMO should now be clean.
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+
+  // No more requests.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+}
+
+// Tests pinned read with interleaved writeback.
+TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ReadPinAwaitingClean, 0) {
+  // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
+  if (!&get_root_resource) {
+    printf("Root resource not available, skipping\n");
+    return;
+  }
+
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, create_option, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+
+  fbl::Array<uint8_t> expected(new uint8_t[zx_system_get_page_size()](),
+                               zx_system_get_page_size());
+  vmo->GenerateBufferContents(expected.get(), 1, 0);
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // Write to the VMO.
+  TestThread t([vmo]() -> bool {
+    uint8_t data[zx_system_get_page_size()];
+    memset(data, 0xaa, sizeof(data));
+    return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK;
+  });
+  ASSERT_TRUE(t.Start());
+
+  if (create_option & ZX_VMO_TRAP_DIRTY) {
+    ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+    ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
+  }
+  ASSERT_TRUE(t.Wait());
+
+  // Verify contents and dirty ranges.
+  memset(expected.get(), 0xaa, zx_system_get_page_size());
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  zx_vmo_dirty_range_t range = {.offset = 0, .length = 1, .options = 0};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // Begin writeback on the dirty range.
+  ASSERT_TRUE(pager.WritebackBeginPages(vmo, 0, 1));
+
+  // Pin a page for read.
+  zx::pmt pmt;
+  zx::handle iommu;
+  zx::bti bti;
+  zx_iommu_desc_dummy_t desc;
+  ASSERT_OK(zx_iommu_create(get_root_resource(), ZX_IOMMU_TYPE_DUMMY, &desc, sizeof(desc),
+                            iommu.reset_and_get_address()));
+  ASSERT_OK(zx_bti_create(iommu.get(), 0, 0xdeadbeef, bti.reset_and_get_address()));
+  zx_paddr_t addr;
+  ASSERT_OK(bti.pin(ZX_BTI_PERM_READ, vmo->vmo(), 0, zx_system_get_page_size(), &addr, 1, &pmt));
+
+  auto unpin = fbl::MakeAutoCall([&pmt]() {
+    if (pmt) {
+      pmt.unpin();
+    }
+  });
+
+  // End the writeback we started earlier. This should succeed.
+  ASSERT_TRUE(pager.WritebackEndPages(vmo, 0, 1));
+
+  // The VMO should now be clean.
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+
+  // No more requests.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+}
+
+// Tests pinned write with interleaved writeback.
+TEST_WITH_AND_WITHOUT_TRAP_DIRTY(WritePinAwaitingClean, 0) {
+  // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
+  if (!&get_root_resource) {
+    printf("Root resource not available, skipping\n");
+    return;
+  }
+
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, create_option, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+
+  fbl::Array<uint8_t> expected(new uint8_t[zx_system_get_page_size()](),
+                               zx_system_get_page_size());
+  vmo->GenerateBufferContents(expected.get(), 1, 0);
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // Write to the VMO.
+  TestThread t1([vmo]() -> bool {
+    uint8_t data[zx_system_get_page_size()];
+    memset(data, 0xaa, sizeof(data));
+    return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK;
+  });
+  ASSERT_TRUE(t1.Start());
+
+  if (create_option & ZX_VMO_TRAP_DIRTY) {
+    ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+    ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
+  }
+  ASSERT_TRUE(t1.Wait());
+
+  // Verify contents and dirty ranges.
+  memset(expected.get(), 0xaa, zx_system_get_page_size());
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  zx_vmo_dirty_range_t range = {.offset = 0, .length = 1, .options = 0};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // Begin writeback on the dirty range.
+  ASSERT_TRUE(pager.WritebackBeginPages(vmo, 0, 1));
+
+  // Pin a page for write.
+  zx::pmt pmt;
+  TestThread t2([&pmt, vmo]() -> bool {
+    zx::handle iommu;
+    zx::bti bti;
+    zx_iommu_desc_dummy_t desc;
+    if (zx_iommu_create(get_root_resource(), ZX_IOMMU_TYPE_DUMMY, &desc, sizeof(desc),
+                        iommu.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    if (zx_bti_create(iommu.get(), 0, 0xdeadbeef, bti.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    zx_paddr_t addr;
+    return bti.pin(ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE, vmo->vmo(), 0, zx_system_get_page_size(),
+                   &addr, 1, &pmt) == ZX_OK;
+  });
+
+  auto unpin = fbl::MakeAutoCall([&pmt]() {
+    if (pmt) {
+      pmt.unpin();
+    }
+  });
+
+  ASSERT_TRUE(t2.Start());
+
+  // If we're trapping dirty transitions, the pin will generate a DIRTY request.
+  if (create_option & ZX_VMO_TRAP_DIRTY) {
+    ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+    ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
+  }
+
+  ASSERT_TRUE(t2.Wait());
+
+  // End the writeback we started earlier. This should not clean anything.
+  ASSERT_TRUE(pager.WritebackEndPages(vmo, 0, 1));
+
+  // Verify contents and dirty ranges.
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // Unpin the VMO and attempt writeback again.
+  if (pmt) {
+    pmt.unpin();
+    pmt.reset();
+  }
+
+  ASSERT_TRUE(pager.WritebackBeginPages(vmo, 0, 1));
+  ASSERT_TRUE(pager.WritebackEndPages(vmo, 0, 1));
+
+  // The VMO should now be clean.
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+
+  // No more requests.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+}
+
+// Tests delayed pinned write with interleaved writeback.
+TEST(PagerWriteback, DelayedPinAwaitingClean) {
+  // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
+  if (!&get_root_resource) {
+    printf("Root resource not available, skipping\n");
+    return;
+  }
+
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, ZX_VMO_TRAP_DIRTY, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+
+  fbl::Array<uint8_t> expected(new uint8_t[zx_system_get_page_size()](),
+                               zx_system_get_page_size());
+  vmo->GenerateBufferContents(expected.get(), 1, 0);
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // Write to the VMO.
+  TestThread t1([vmo]() -> bool {
+    uint8_t data[zx_system_get_page_size()];
+    memset(data, 0xaa, sizeof(data));
+    return vmo->vmo().write(&data[0], 0, sizeof(data)) == ZX_OK;
+  });
+  ASSERT_TRUE(t1.Start());
+
+  ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+  ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
+  ASSERT_TRUE(t1.Wait());
+
+  // Verify contents and dirty ranges.
+  memset(expected.get(), 0xaa, zx_system_get_page_size());
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  zx_vmo_dirty_range_t range = {.offset = 0, .length = 1, .options = 0};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // Begin writeback on the dirty range.
+  ASSERT_TRUE(pager.WritebackBeginPages(vmo, 0, 1));
+
+  // Try to pin for write.
+  zx::pmt pmt;
+  TestThread t([&pmt, vmo]() -> bool {
+    zx::handle iommu;
+    zx::bti bti;
+    zx_iommu_desc_dummy_t desc;
+    if (zx_iommu_create(get_root_resource(), ZX_IOMMU_TYPE_DUMMY, &desc, sizeof(desc),
+                        iommu.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    if (zx_bti_create(iommu.get(), 0, 0xdeadbeef, bti.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    zx_paddr_t addr;
+    return bti.pin(ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE, vmo->vmo(), 0, zx_system_get_page_size(),
+                   &addr, 1, &pmt) == ZX_OK;
+  });
+
+  auto unpin = fbl::MakeAutoCall([&pmt]() {
+    if (pmt) {
+      pmt.unpin();
+    }
+  });
+
+  ASSERT_TRUE(t.Start());
+
+  // We should see a DIRTY request from the pin.
+  ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+
+  // End the writeback we started earlier. This should succeed as we haven't successfully pinned
+  // for write yet.
+  ASSERT_TRUE(pager.WritebackEndPages(vmo, 0, 1));
+
+  // Now succeed the pin attempt.
+  ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
+  ASSERT_TRUE(t.Wait());
+
+  // Verify contents and dirty ranges.
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // Should not be able to writeback while pinned.
+  ASSERT_TRUE(pager.WritebackBeginPages(vmo, 0, 1));
+  ASSERT_TRUE(pager.WritebackEndPages(vmo, 0, 1));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // No more requests.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+}
+
+// Tests failed pin with interleaved writeback.
+TEST(PagerWriteback, FailedPinAwaitingClean) {
+  // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
+  if (!&get_root_resource) {
+    printf("Root resource not available, skipping\n");
+    return;
+  }
+
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, ZX_VMO_TRAP_DIRTY, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+
+  fbl::Array<uint8_t> expected(new uint8_t[zx_system_get_page_size()](),
+                               zx_system_get_page_size());
+  vmo->GenerateBufferContents(expected.get(), 1, 0);
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // Write to the VMO.
+  TestThread t1([vmo]() -> bool {
+    uint8_t data[zx_system_get_page_size()];
+    memset(data, 0xaa, sizeof(data));
+    return vmo->vmo().write(&data[0], 0, sizeof(data)) == ZX_OK;
+  });
+  ASSERT_TRUE(t1.Start());
+
+  ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+  ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
+  ASSERT_TRUE(t1.Wait());
+
+  // Verify contents and dirty ranges.
+  memset(expected.get(), 0xaa, zx_system_get_page_size());
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  zx_vmo_dirty_range_t range = {.offset = 0, .length = 1, .options = 0};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // Begin writeback on the dirty range.
+  ASSERT_TRUE(pager.WritebackBeginPages(vmo, 0, 1));
+
+  // Try to pin for write.
+  zx::pmt pmt;
+  TestThread t([&pmt, vmo]() -> bool {
+    zx::handle iommu;
+    zx::bti bti;
+    zx_iommu_desc_dummy_t desc;
+    if (zx_iommu_create(get_root_resource(), ZX_IOMMU_TYPE_DUMMY, &desc, sizeof(desc),
+                        iommu.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    if (zx_bti_create(iommu.get(), 0, 0xdeadbeef, bti.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    zx_paddr_t addr;
+    return bti.pin(ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE, vmo->vmo(), 0, zx_system_get_page_size(),
+                   &addr, 1, &pmt) == ZX_OK;
+  });
+
+  auto unpin = fbl::MakeAutoCall([&pmt]() {
+    if (pmt) {
+      pmt.unpin();
+    }
+  });
+
+  ASSERT_TRUE(t.Start());
+
+  // We should see a DIRTY request from the pin.
+  ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+
+  // End the writeback we started earlier. This should succeed as we haven't successfully pinned
+  // for write yet.
+  ASSERT_TRUE(pager.WritebackEndPages(vmo, 0, 1));
+
+  // Fail the pin attempt.
+  ASSERT_TRUE(pager.FailPages(vmo, 0, 1));
+  ASSERT_TRUE(t.WaitForFailure());
+
+  // Verify contents and dirty ranges.
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // No more requests.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+}
+
+// Tests that writing to a page after pinning does not generate additional DIRTY requests.
+TEST(PagerWriteback, DirtyAfterPin) {
+  // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
+  if (!&get_root_resource) {
+    printf("Root resource not available, skipping\n");
+    return;
+  }
+
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, ZX_VMO_TRAP_DIRTY, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+
+  fbl::Array<uint8_t> expected(new uint8_t[zx_system_get_page_size()](),
+                               zx_system_get_page_size());
+  vmo->GenerateBufferContents(expected.get(), 1, 0);
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // Pin a page for write.
+  zx::pmt pmt;
+  TestThread t([&pmt, vmo]() -> bool {
+    zx::handle iommu;
+    zx::bti bti;
+    zx_iommu_desc_dummy_t desc;
+    if (zx_iommu_create(get_root_resource(), ZX_IOMMU_TYPE_DUMMY, &desc, sizeof(desc),
+                        iommu.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    if (zx_bti_create(iommu.get(), 0, 0xdeadbeef, bti.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    zx_paddr_t addr;
+    return bti.pin(ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE, vmo->vmo(), 0, zx_system_get_page_size(),
+                   &addr, 1, &pmt) == ZX_OK;
+  });
+
+  auto unpin = fbl::MakeAutoCall([&pmt]() {
+    if (pmt) {
+      pmt.unpin();
+    }
+  });
+
+  ASSERT_TRUE(t.Start());
+
+  // The pin will generate a DIRTY request.
+  ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+  ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
+  ASSERT_TRUE(t.Wait());
+
+  // Verify contents and dirty ranges.
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  zx_vmo_dirty_range_t range = {.offset = 0, .length = 1, .options = 0};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // Write to the VMO. This should not generate further DIRTY requests.
+  uint8_t data = 0xaa;
+  ASSERT_OK(vmo->vmo().write(&data, 0, sizeof(data)));
+
+  // Verify contents and dirty ranges.
+  memset(expected.get(), data, sizeof(data));
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // No more requests.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+}
+
+// Tests that pinning an already dirty page does not generate additional DIRTY requests.
+TEST(PagerWriteback, PinAfterDirty) {
+  // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
+  if (!&get_root_resource) {
+    printf("Root resource not available, skipping\n");
+    return;
+  }
+
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, ZX_VMO_TRAP_DIRTY, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+
+  fbl::Array<uint8_t> expected(new uint8_t[zx_system_get_page_size()](),
+                               zx_system_get_page_size());
+  vmo->GenerateBufferContents(expected.get(), 1, 0);
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // Write to the VMO.
+  uint8_t data = 0xaa;
+  TestThread t([vmo, data]() -> bool { return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK; });
+
+  // We should see a DIRTY request.
+  ASSERT_TRUE(t.Start());
+  ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+  ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
+  ASSERT_TRUE(t.Wait());
+
+  // Verify contents and dirty ranges.
+  memset(expected.get(), data, sizeof(data));
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  zx_vmo_dirty_range_t range = {.offset = 0, .length = 1, .options = 0};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // Pin a page for write. This should not generate further DIRTY requests.
+  zx::pmt pmt;
+  zx::handle iommu;
+  zx::bti bti;
+  zx_iommu_desc_dummy_t desc;
+  ASSERT_OK(zx_iommu_create(get_root_resource(), ZX_IOMMU_TYPE_DUMMY, &desc, sizeof(desc),
+                            iommu.reset_and_get_address()));
+  ASSERT_OK(zx_bti_create(iommu.get(), 0, 0xdeadbeef, bti.reset_and_get_address()));
+  zx_paddr_t addr;
+  ASSERT_OK(bti.pin(ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE, vmo->vmo(), 0, zx_system_get_page_size(),
+                    &addr, 1, &pmt));
+
+  auto unpin = fbl::MakeAutoCall([&pmt]() {
+    if (pmt) {
+      pmt.unpin();
+    }
+  });
+
+  // No DIRTY requests seen.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+
+  // Verify contents and dirty ranges.
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // No more requests.
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+}
+
+// Tests that both READ and DIRTY requests are generated as expected when pinning an unpopulated
+// range for write.
+TEST_WITH_AND_WITHOUT_TRAP_DIRTY(PinForWriteUnpopulated, 0) {
+  // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
+  if (!&get_root_resource) {
+    printf("Root resource not available, skipping\n");
+    return;
+  }
+
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(2, create_option, &vmo));
+  // Supply only one page so we can fault on the other.
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+
+  fbl::Array<uint8_t> expected(new uint8_t[2 * zx_system_get_page_size()](),
+                               2 * zx_system_get_page_size());
+  vmo->GenerateBufferContents(expected.get(), 2, 0);
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // Pin both pages for write.
+  zx::pmt pmt;
+  TestThread t([&pmt, vmo]() -> bool {
+    zx::handle iommu;
+    zx::bti bti;
+    zx_iommu_desc_dummy_t desc;
+    if (zx_iommu_create(get_root_resource(), ZX_IOMMU_TYPE_DUMMY, &desc, sizeof(desc),
+                        iommu.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    if (zx_bti_create(iommu.get(), 0, 0xdeadbeef, bti.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    zx_paddr_t addr[2];
+    return bti.pin(ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE, vmo->vmo(), 0,
+                   2 * zx_system_get_page_size(), addr, 2, &pmt) == ZX_OK;
+  });
+
+  auto unpin = fbl::MakeAutoCall([&pmt]() {
+    if (pmt) {
+      pmt.unpin();
+    }
+  });
+
+  ASSERT_TRUE(t.Start());
+
+  // If we're trapping dirty transitions, the pin will generate a DIRTY request for the page already
+  // present.
+  if (create_option & ZX_VMO_TRAP_DIRTY) {
+    ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+    ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
+  }
+
+  // We should see a READ request for the unpopulated page.
+  ASSERT_TRUE(pager.WaitForPageRead(vmo, 1, 1, ZX_TIME_INFINITE));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 1, 1));
+
+  // If we're trapping dirty transitions, the pin will generate a DIRTY request for the second page.
+  if (create_option & ZX_VMO_TRAP_DIRTY) {
+    ASSERT_TRUE(pager.WaitForPageDirty(vmo, 1, 1, ZX_TIME_INFINITE));
+    ASSERT_TRUE(pager.DirtyPages(vmo, 1, 1));
+  }
+
+  ASSERT_TRUE(t.Wait());
+
+  // Verify contents and dirty ranges.
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 2, expected.get(), true));
+  zx_vmo_dirty_range_t range = {.offset = 0, .length = 2, .options = 0};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // No more requests.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+}
+
+// Tests that a pin for writing whose DIRTY request the pager fails leaves the page unpinned and
+// clean. Ported from upstream's NotModifiedFailedPinWrite (4d21a3a590a9) without its checks of the
+// VMO modified state, which this tree does not track.
+TEST(PagerWriteback, FailedPinWrite) {
+  // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
+  if (!&get_root_resource) {
+    printf("Root resource not available, skipping\n");
+    return;
+  }
+
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, ZX_VMO_TRAP_DIRTY | ZX_VMO_RESIZABLE, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+
+  fbl::Array<uint8_t> expected(new uint8_t[zx_system_get_page_size()](),
+                               zx_system_get_page_size());
+  vmo->GenerateBufferContents(expected.get(), 1, 0);
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // Pin a page for write.
+  zx::pmt pmt;
+  TestThread t([&pmt, vmo]() -> bool {
+    zx::handle iommu;
+    zx::bti bti;
+    zx_iommu_desc_dummy_t desc;
+    if (zx_iommu_create(get_root_resource(), ZX_IOMMU_TYPE_DUMMY, &desc, sizeof(desc),
+                        iommu.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    if (zx_bti_create(iommu.get(), 0, 0xdeadbeef, bti.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    zx_paddr_t addr;
+    return bti.pin(ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE, vmo->vmo(), 0, zx_system_get_page_size(),
+                   &addr, 1, &pmt) == ZX_OK;
+  });
+
+  auto unpin = fbl::MakeAutoCall([&pmt]() {
+    if (pmt) {
+      pmt.unpin();
+    }
+  });
+
+  ASSERT_TRUE(t.Start());
+
+  // We should see a DIRTY request.
+  ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+
+  // Fail the DIRTY request, so that the overall pin fails.
+  ASSERT_TRUE(pager.FailPages(vmo, 0, 1));
+  ASSERT_TRUE(t.WaitForFailure());
+
+  // Verify contents and dirty ranges.
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // No more requests.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+
+  // A resize cannot drop a pinned page, so this succeeds only if the failed pin left the page
+  // unpinned.
+  ASSERT_TRUE(vmo->Resize(0));
+}
+
+// Tests that a pin for writing that fails part of the way leaves every page unpinned, and dirty
+// only where the pager dirtied it. Ported from upstream's NotModifiedPartialFailedPinWrite
+// (4d21a3a590a9) without its checks of the VMO modified state, which this tree does not track.
+// Upstream asks to dirty both pages with one request; this tree asks once per page, so the test
+// answers two.
+TEST(PagerWriteback, PartialFailedPinWrite) {
+  // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
+  if (!&get_root_resource) {
+    printf("Root resource not available, skipping\n");
+    return;
+  }
+
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(2, ZX_VMO_TRAP_DIRTY | ZX_VMO_RESIZABLE, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 2));
+
+  fbl::Array<uint8_t> expected(new uint8_t[2 * zx_system_get_page_size()](),
+                               2 * zx_system_get_page_size());
+  vmo->GenerateBufferContents(expected.get(), 2, 0);
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 2, expected.get(), true));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // Pin both pages for write.
+  zx::pmt pmt;
+  TestThread t([&pmt, vmo]() -> bool {
+    zx::handle iommu;
+    zx::bti bti;
+    zx_iommu_desc_dummy_t desc;
+    if (zx_iommu_create(get_root_resource(), ZX_IOMMU_TYPE_DUMMY, &desc, sizeof(desc),
+                        iommu.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    if (zx_bti_create(iommu.get(), 0, 0xdeadbeef, bti.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    zx_paddr_t addr[2];
+    return bti.pin(ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE, vmo->vmo(), 0,
+                   2 * zx_system_get_page_size(), addr, 2, &pmt) == ZX_OK;
+  });
+
+  auto unpin = fbl::MakeAutoCall([&pmt]() {
+    if (pmt) {
+      pmt.unpin();
+    }
+  });
+
+  ASSERT_TRUE(t.Start());
+
+  // Dirty the first page but fail the second, and wait for the overall pin to fail.
+  ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+  ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
+  ASSERT_TRUE(pager.WaitForPageDirty(vmo, 1, 1, ZX_TIME_INFINITE));
+  ASSERT_TRUE(pager.FailPages(vmo, 1, 1));
+  ASSERT_TRUE(t.WaitForFailure());
+
+  // Verify contents and dirty ranges.
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 2, expected.get(), true));
+  zx_vmo_dirty_range_t range = {.offset = 0, .length = 1, .options = 0};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // No more requests.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+
+  // A resize cannot drop a pinned page, so this succeeds only if the failed pin left both pages
+  // unpinned.
+  ASSERT_TRUE(vmo->Resize(0));
+}
 
 }  // namespace pager_tests

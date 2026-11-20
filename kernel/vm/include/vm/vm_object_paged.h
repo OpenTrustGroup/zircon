@@ -71,7 +71,7 @@ public:
     zx_status_t HintRange(uint64_t offset, uint64_t len, EvictionHint hint) override;
 
     zx_status_t Pin(uint64_t offset, uint64_t len) override;
-    zx_status_t CommitRangePinned(uint64_t offset, uint64_t len) override;
+    zx_status_t CommitRangePinned(uint64_t offset, uint64_t len, bool write) override;
     void Unpin(uint64_t offset, uint64_t len) override;
 
     zx_status_t Read(void* ptr, uint64_t offset, size_t len) override;

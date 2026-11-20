@@ -98,8 +98,9 @@ public:
     }
 
     // Commits the given range of the vmo and pins it, so that no page can be taken
-    // between the commit and the pin.
-    virtual zx_status_t CommitRangePinned(uint64_t offset, uint64_t len) {
+    // between the commit and the pin. |write| says whether the pin is for writing, in which
+    // case the pages are dirtied once pinned, as upstream does.
+    virtual zx_status_t CommitRangePinned(uint64_t offset, uint64_t len, bool write) {
         return ZX_ERR_NOT_SUPPORTED;
     }
 
