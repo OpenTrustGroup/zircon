@@ -1200,6 +1200,85 @@ static bool vmo_lookup_marks_accessed_test() {
 
     END_TEST;
 }
+
+// Tests that a clone of a pager-backed VMO dedups its zero forks, as upstream's does. The parent
+// holds a zero marker the pager supplied, a write through the clone forks the zero page, and the
+// scanner returns the fork to a marker that still reads as zero, leaving the parent alone.
+static bool vmo_pager_clone_zero_fork_test() {
+    BEGIN_TEST;
+    AutoVmScannerDisable scanner_disable;
+
+    fbl::RefPtr<VmObjectPaged> vmo;
+    ASSERT_EQ(ZX_OK, vm_unittest::make_uncommitted_pager_vmo(1, false, false, &vmo),
+              "creating a pager-backed vmo\n");
+    // An aux VMO with nothing committed hands over an empty slot, which the supply turns into a
+    // zero marker.
+    fbl::RefPtr<VmObject> aux;
+    ASSERT_EQ(ZX_OK, VmObjectPaged::Create(PMM_ALLOC_FLAG_ANY, PAGE_SIZE, &aux), "aux vmo\n");
+    VmPageSpliceList splice;
+    ASSERT_EQ(ZX_OK, aux->TakePages(0, PAGE_SIZE, &splice), "taking the empty slot\n");
+    ASSERT_EQ(ZX_OK, vmo->SupplyPages(0, PAGE_SIZE, &splice), "supplying a zero marker\n");
+    EXPECT_EQ(0u, vmo->AllocatedPages(), "the parent holds a marker\n");
+
+    fbl::RefPtr<VmObject> clone;
+    ASSERT_EQ(ZX_OK, vmo->CloneCOW(0, PAGE_SIZE, false, &clone), "cloning\n");
+
+    // Store a zero through a mapping of the clone. The hardware write fault forks the zero page
+    // the parent hands out for its marker.
+    void* ptr;
+    VmAspace* ka = VmAspace::kernel_aspace();
+    ASSERT_EQ(ZX_OK, ka->MapObjectInternal(clone, "test", 0, PAGE_SIZE, &ptr, 0, 0, kArchRwFlags),
+              "mapping the clone\n");
+    static_cast<volatile uint8_t*>(ptr)[0] = 0;
+    EXPECT_EQ(1u, clone->AllocatedPages(), "the write forked a page into the clone\n");
+
+    paddr_t pa = 0;
+    auto lookup_fn = [](void* context, size_t offset, size_t index, paddr_t pa) {
+        *static_cast<paddr_t*>(context) = pa;
+        return ZX_OK;
+    };
+    ASSERT_EQ(ZX_OK, clone->Lookup(0, PAGE_SIZE, 0, lookup_fn, &pa), "looking up the fork\n");
+    vm_page_t* page = paddr_to_vm_page(pa);
+    ASSERT_TRUE(page, "page for the fork\n");
+    EXPECT_TRUE(pmm_page_queues().DebugPageIsUnswappableZeroFork(page),
+                "the clone's fork is queued as a zero fork\n");
+
+    // The dedup refuses a VMO the kernel has mapped, so drop the mapping first, then drain the
+    // queue as vmo_zero_fork_queue_test does.
+    EXPECT_EQ(ZX_OK, ka->FreeRegion((vaddr_t)ptr), "unmapping the clone\n");
+    scanner_do_zero_scan(UINT64_MAX);
+    EXPECT_EQ(0u, clone->AllocatedPages(), "the fork deduped back to a marker\n");
+    EXPECT_EQ(0u, vmo->AllocatedPages(), "the parent is untouched\n");
+
+    uint8_t readback = 0xff;
+    EXPECT_EQ(ZX_OK, clone->Read(&readback, 0, sizeof(readback)), "reading the clone\n");
+    EXPECT_EQ(0u, readback, "the clone reads back as zero\n");
+
+    // A marker in a clone has to hide whatever the parent holds, so try one over a parent page
+    // that is not zero: fork the page into the clone, zero the clone's copy, and reclaim it.
+    vm_page_t* parent_page;
+    fbl::RefPtr<VmObjectPaged> parent;
+    ASSERT_EQ(ZX_OK, vm_unittest::make_committed_pager_vmo(1, false, false, &parent_page, &parent),
+              "creating a second pager-backed vmo\n");
+    const uint8_t kParentByte = 0xa5;
+    ASSERT_EQ(ZX_OK, parent->Write(&kParentByte, 0, sizeof(kParentByte)), "writing the parent\n");
+    fbl::RefPtr<VmObject> clone2;
+    ASSERT_EQ(ZX_OK, parent->CloneCOW(0, PAGE_SIZE, false, &clone2), "cloning again\n");
+    const uint8_t kZero = 0;
+    ASSERT_EQ(ZX_OK, clone2->Write(&kZero, 0, sizeof(kZero)), "zeroing the clone's copy\n");
+    EXPECT_EQ(1u, clone2->AllocatedPages(), "the write forked the parent's page\n");
+    EXPECT_EQ(1u, clone2->ScanForZeroPages(true), "the clone's zero copy is reclaimed\n");
+    EXPECT_EQ(0u, clone2->AllocatedPages(), "the clone holds a marker\n");
+
+    readback = 0xff;
+    EXPECT_EQ(ZX_OK, clone2->Read(&readback, 0, sizeof(readback)), "reading the clone\n");
+    EXPECT_EQ(0u, readback, "the clone's marker reads as zero, not as the parent\n");
+    readback = 0;
+    EXPECT_EQ(ZX_OK, parent->Read(&readback, 0, sizeof(readback)), "reading the parent\n");
+    EXPECT_EQ(kParentByte, readback, "the parent keeps its content\n");
+
+    END_TEST;
+}
 #endif  // WITH_USER_PAGER
 
 // TODO(ZX-1431): The ARM code's error codes are always ZX_ERR_INTERNAL, so
@@ -1319,6 +1398,7 @@ VM_UNITTEST(vmo_zero_scan_test)
 VM_UNITTEST(vmo_zero_fork_queue_test)
 VM_UNITTEST(vmo_detach_closes_source_test)
 VM_UNITTEST(vmo_lookup_marks_accessed_test)
+VM_UNITTEST(vmo_pager_clone_zero_fork_test)
 #endif
 VM_UNITTEST(arch_noncontiguous_map)
 // Uncomment for debugging

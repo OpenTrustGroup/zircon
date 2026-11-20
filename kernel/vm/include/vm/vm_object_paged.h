@@ -257,6 +257,14 @@ private:
     // and a hardware fault is left to the page table accessed bits.
     void UpdateOnAccessLocked(vm_page_t* page, uint pf_flags) TA_REQ(lock_);
 
+    // Upstream's has_pager_backlinks_locked(): whether this VMO's own pages are the pager's, which
+    // upstream keeps out of zero page de-duplication. Upstream keeps a detached source, where this
+    // tree clears page_source_, so a detached VMO still counts. A clone of a pager-backed VMO holds
+    // no source and does not; its pages are its own.
+    bool has_pager_backlinks_locked() const TA_REQ(lock_) {
+        return is_source_preserving_page_content() || page_source_detached_;
+    }
+
     // Upstream's is_source_preserving_page_content(). A content-preserving source (the user
     // pager) owns the VMO's content, which is what makes the kernel-supplied zeroes beyond
     // supply_zero_offset_, and dirty tracking over them, meaningful.

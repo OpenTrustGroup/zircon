@@ -1071,12 +1071,14 @@ void VmObjectPaged::AddPageToPageQueuesLocked(vm_page_t* p, uint64_t offset, boo
     // themselves pager-backed and go into the unswappable queue.
     if (page_source_) {
         pmm_page_queues().SetPagerBacked(p, this, offset);
-    } else if (zero_fork && !is_contiguous_ && !is_pager_backed()) {
+    } else if (zero_fork && !is_contiguous_ && !has_pager_backlinks_locked()) {
         // The zero fork queue is a hint for the scanner and nothing else: the page is
         // unswappable either way, and the scanner revalidates the contents under this
         // VMO's lock before it dedups. A VMO the scanner refuses for good, contiguous or
-        // pager-backed, keeps its pages out of the queue, as upstream does; whether a VMO
-        // is mapped into the kernel can change, so that is left to the scanner's check.
+        // holding the pager's own pages, keeps its pages out of the queue, as upstream
+        // does; a clone of a pager-backed VMO owns its forks and queues them, as upstream's
+        // does. Whether a VMO is mapped into the kernel can change, so that is left to the
+        // scanner's check.
         pmm_page_queues().SetUnswappableZeroFork(p, this, offset);
     } else {
         pmm_page_queues().SetUnswappable(p);
@@ -1305,10 +1307,13 @@ bool VmObjectPaged::CanDedupZeroPagesLocked() {
         return false;
     }
 
-    // In a pager-backed VMO a marker means content the pager supplied as zeroes and holds
-    // clean, so a page there may only become one through the pager. Upstream likewise
-    // leaves VMOs whose source preserves content alone.
-    if (is_pager_backed()) {
+    // In a VMO that holds the pager's pages a marker means content the pager supplied as
+    // zeroes and holds clean, so a page there may only become one through the pager. Upstream
+    // never queues such a page as a zero fork, so its scanner never reaches one; this check
+    // also keeps the whole-VMO scan off them. A clone of a pager-backed VMO is deduped as any
+    // other VMO, as upstream's is: its pages are private copies, and a marker in a clone reads
+    // as zero ahead of the parent.
+    if (has_pager_backlinks_locked()) {
         return false;
     }
 
@@ -1376,9 +1381,14 @@ uint32_t VmObjectPaged::ScanForZeroPages(bool reclaim) {
         return 0;
     }
 
-    // Unmap the whole VMO up front rather than per page. Counting without reclaiming
-    // still needs it: a page can only be called zero once nothing can be writing to it.
-    RangeChangeUpdateLocked(0, size_);
+    // Reclaiming unmaps the whole VMO up front rather than per page: a page can only be
+    // replaced once nothing can be writing to it. Upstream only removes write permission
+    // to count, but 2018's RangeChangeUpdateLocked always unmaps, and dropping every read
+    // mapping of the VMO just to count is not worth it, so a count leaves the mappings
+    // alone and is as racy as any count of a VMO in use.
+    if (reclaim) {
+        RangeChangeUpdateLocked(0, size_);
+    }
 
     uint32_t count = 0;
     page_list_.ForEveryPage([&count, reclaim](VmPageOrMarker* p, uint64_t off) {
@@ -1677,7 +1687,7 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
         if (is_source_preserving_page_content()) {
             p->flags |= VM_PAGE_PAGER_DIRTY;
         } else if (!page_source_ && (pf_flags & VMM_PF_FLAG_SW_FAULT) == 0 &&
-                   !is_contiguous_ && !is_pager_backed()) {
+                   !is_contiguous_ && !has_pager_backlinks_locked()) {
             // Like a fork of the zero page below, a page that replaces a marker on a hardware
             // fault holds zeroes until the write lands, so it is a zero fork again, and the
             // scanner may return it to a marker as often as it is left zero.
@@ -1764,9 +1774,8 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
             // add the new page and return it. A copy of the shared zero page is a zero
             // fork: the clone holds a private page whose contents are identical to the
             // marker it would otherwise have, so the scanner can collapse it again if
-            // the write never lands. Only a pager-backed parent hands out the zero page,
-            // though, and a pager-backed VMO's pages stay out of the zero fork queue, so
-            // AddPageToPageQueuesLocked ignores this today.
+            // the write never lands. Only a pager-backed parent hands out the zero page, so
+            // this is a clone of a pager-backed VMO, whose forks are its own.
             status = AddPageLocked(p_clone, offset,
                                    p == vm_get_zero_page() &&
                                        (pf_flags & VMM_PF_FLAG_SW_FAULT) == 0);

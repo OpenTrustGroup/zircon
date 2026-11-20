@@ -14,8 +14,9 @@
 //
 // page_queues.cpp, evictor.cpp and scanner.cpp all leave the build together
 // (see rules.mk): the evictor reclaims only what the queues classify, and the
-// scanner's sole job is to enable the evictor and to serve the queues' accessed
-// scan.
+// scanner enables the evictor and dedups zero pages it pops from the zero fork
+// queue, which these stubs keep empty. Zero page de-duplication is not specific
+// to the pager, so a kernel built without it does without that too.
 
 #include <vm/page_queues.h>
 
