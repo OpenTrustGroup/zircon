@@ -882,7 +882,8 @@ zx_status_t VmObjectPaged::WritebackEnd(uint64_t offset, uint64_t len) {
 }
 
 // Adapted from VmCowPages::DetachSourceLocked (upstream): detaches the page source, which stays
-// with the VMO, as upstream's does, until the destructor closes it.
+// with the VMO, as upstream's does, until the destructor closes it, and removes the pages the
+// pager does not still have to write back.
 void VmObjectPaged::DetachSource() {
     canary_.Assert();
 
@@ -892,30 +893,42 @@ void VmObjectPaged::DetachSource() {
         // A detached source fails every request for a missing page, so a later fault fails too.
         page_source_->Detach();
         if (size_ > 0) {
-            // Decommit pager-backed pages and tear down stale mappings.
+            // As upstream, remove the pages so that later faults on this VMO and its clones fail,
+            // except the ones that are dirty or awaiting clean: the pager still has to write those
+            // back, and can find them by querying the dirty ranges. A page of a source that does
+            // not preserve content is never dirty tracked, so all of its pages go.
+            //
+            // Upstream asserts that nothing is pinned here, and a release build frees a pinned page
+            // anyway. A pinned page belongs to whoever pinned it, a BTI or a CommitRangePinned
+            // waiting on this pager, until it is unpinned. Freeing it would hand memory a device
+            // may still use back to the pmm, and the unpin would then find no page and assert. Keep
+            // the pinned pages as well; the unpin leaves them in the VMO, and the VMO's destructor
+            // frees them.
+            //
+            // Unmap the whole range at once, even though some pages stay.
             RangeChangeUpdateLocked(0, size_);
-            if (!AnyPagesPinnedLocked(0, size_)) {
-                page_list_.FreeAllPages();
-            } else {
-                // A pinned page belongs to whoever pinned it, a BTI or a CommitRangePinned
-                // waiting on this pager, until it is unpinned. Freeing it would hand memory a
-                // device may still use back to the pmm, and the unpin would then find no page
-                // and assert. Free everything else and leave the pinned pages; the unpin keeps
-                // them, and the VMO's destructor frees them.
-                list_node freed;
-                list_initialize(&freed);
-                page_list_.ForEveryPage([&freed](VmPageOrMarker* p, uint64_t off) {
-                    if (p->IsMarker()) {
-                        p->ReleaseMarker();
-                    } else if (p->IsPage() && p->Page()->object.pin_count == 0) {
-                        vm_page_t* page = p->ReleasePage();
-                        pmm_page_queues().RemoveIfQueued(page);
-                        list_add_tail(&freed, &page->queue_node);
-                    }
+            const bool dirty_tracked = is_source_preserving_page_content();
+            list_node freed;
+            list_initialize(&freed);
+            page_list_.ForEveryPage([&freed, dirty_tracked](VmPageOrMarker* p, uint64_t off) {
+                // A marker is a clean zero page. Replace it with an empty slot.
+                if (p->IsMarker()) {
+                    p->ReleaseMarker();
                     return ZX_ERR_NEXT;
-                });
-                pmm_free(&freed);
-            }
+                }
+                DEBUG_ASSERT(p->IsPage());
+                if (dirty_tracked && (p->Page()->flags & VM_PAGE_PAGER_DIRTY)) {
+                    return ZX_ERR_NEXT;
+                }
+                if (p->Page()->object.pin_count != 0) {
+                    return ZX_ERR_NEXT;
+                }
+                vm_page_t* page = p->ReleasePage();
+                pmm_page_queues().RemoveIfQueued(page);
+                list_add_tail(&freed, &page->queue_node);
+                return ZX_ERR_NEXT;
+            });
+            pmm_free(&freed);
         }
     }
 }

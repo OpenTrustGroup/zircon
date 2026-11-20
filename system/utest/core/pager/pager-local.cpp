@@ -399,7 +399,8 @@ TEST(PagerLocal, OpsAfterDetach) {
 
 // Tests that a detach leaves a pinned page to whoever pinned it. The detach used to free every
 // page, pinned or not, so the unpin found no page there and hit an always-on ASSERT. Upstream
-// asserts that nothing is pinned instead, and in a release build keeps every page.
+// asserts that nothing is pinned instead. In a release build F7 then keeps every page, and from
+// abb780818e97 on it frees the pinned ones along with the rest.
 TEST(PagerLocal, DetachKeepsPinnedPage) {
   // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
   if (!&get_root_resource) {
@@ -568,5 +569,364 @@ TEST(PagerLocal, DirtyPageSurvivesReclaim) {
     zx::nanosleep(zx::deadline_after(zx::msec(50)));
   }
 }
+
+// The tests below are upstream's tests of what a detach does to dirty pages, as they stand at
+// 41dd0daea233: those abb780818e97 added, with the request checks 0cbb780e6812 added to them and
+// the changes 41dd0daea233 made, all after F7. They live here rather than in pager-writeback.cpp,
+// which stays F7's file, so that it can still be re-diffed.
+
+// Convenience macro for tests that want to create VMOs both with and without the ZX_VMO_TRAP_DIRTY
+// flag. |base_create_option| specifies the common create options to be used for both cases. The
+// test body must use the local variable |create_option| to create VMOs.
+#define TEST_WITH_AND_WITHOUT_TRAP_DIRTY(fn_name, base_create_option)                           \
+  void fn_name(uint32_t create_option);                                                         \
+  TEST(PagerWriteback, fn_name##TrapDirty) { fn_name(base_create_option | ZX_VMO_TRAP_DIRTY); } \
+  TEST(PagerWriteback, fn_name##NoTrapDirty) { fn_name(base_create_option); }                   \
+  void fn_name(uint32_t create_option)
+
+// Tests that dirty pages can be written back after detach.
+TEST_WITH_AND_WITHOUT_TRAP_DIRTY(WritebackDirtyPagesAfterDetach, 0) {
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, create_option, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+
+  // Write to a page.
+  uint8_t data = 0xaa;
+  TestThread t([vmo, data]() -> bool { return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK; });
+  ASSERT_TRUE(t.Start());
+
+  if (create_option & ZX_VMO_TRAP_DIRTY) {
+    // Dirty the page.
+    ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+    ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
+  }
+  ASSERT_TRUE(t.Wait());
+
+  // We should have committed the page.
+  zx_info_vmo_t info;
+  ASSERT_OK(vmo->vmo().get_info(ZX_INFO_VMO, &info, sizeof(info), nullptr, nullptr));
+  ASSERT_EQ(zx_system_get_page_size(), info.committed_bytes);
+
+  // Verify that the page is dirty.
+  zx_vmo_dirty_range_t range = {.offset = 0, .length = 1, .options = 0};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // Detach the VMO.
+  ASSERT_TRUE(pager.DetachVmo(vmo));
+  ASSERT_TRUE(pager.WaitForPageComplete(vmo->GetKey(), ZX_TIME_INFINITE));
+
+  // Verify that the page is still dirty.
+  ASSERT_OK(vmo->vmo().get_info(ZX_INFO_VMO, &info, sizeof(info), nullptr, nullptr));
+  ASSERT_EQ(zx_system_get_page_size(), info.committed_bytes);
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // Should be able to read the page and verify its contents.
+  fbl::Array<uint8_t> expected(new uint8_t[zx_system_get_page_size()](),
+                               zx_system_get_page_size());
+  vmo->GenerateBufferContents(expected.get(), 1, 0);
+  memset(expected.get(), data, sizeof(data));
+  // We should be able to read the dirty range both through mappings and with a VMO read.
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), true));
+  ASSERT_TRUE(check_buffer_data(vmo, 0, 1, expected.get(), false));
+
+  // Writeback the page.
+  ASSERT_TRUE(pager.WritebackBeginPages(vmo, 0, 1));
+  ASSERT_TRUE(pager.WritebackEndPages(vmo, 0, 1));
+
+  // Verify that the page is clean now.
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // No more requests.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+}
+
+// Tests that a newly resized range can be written back after detach.
+TEST_WITH_AND_WITHOUT_TRAP_DIRTY(WritebackResizedRangeAfterDetach, ZX_VMO_RESIZABLE) {
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, create_option, &vmo));
+
+  // Resize the VMO up and write a page leaving a gap.
+  ASSERT_TRUE(vmo->Resize(3));
+
+  uint8_t data = 0xbb;
+  TestThread t([vmo, data]() -> bool {
+    return vmo->vmo().write(&data, 2 * zx_system_get_page_size(), sizeof(data)) == ZX_OK;
+  });
+  ASSERT_TRUE(t.Start());
+
+  if (create_option & ZX_VMO_TRAP_DIRTY) {
+    // Dirty the page.
+    ASSERT_TRUE(pager.WaitForPageDirty(vmo, 2, 1, ZX_TIME_INFINITE));
+    ASSERT_TRUE(pager.DirtyPages(vmo, 2, 1));
+  }
+  ASSERT_TRUE(t.Wait());
+
+  // Verify dirty ranges.
+  zx_vmo_dirty_range_t ranges[] = {{1, 1, ZX_VMO_DIRTY_RANGE_IS_ZERO}, {2, 1, 0}};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, ranges, sizeof(ranges) / sizeof(zx_vmo_dirty_range_t)));
+
+  // Only the last page should be committed.
+  zx_info_vmo_t info;
+  ASSERT_OK(vmo->vmo().get_info(ZX_INFO_VMO, &info, sizeof(info), nullptr, nullptr));
+  ASSERT_EQ(zx_system_get_page_size(), info.committed_bytes);
+
+  // Detach the VMO.
+  ASSERT_TRUE(pager.DetachVmo(vmo));
+  ASSERT_TRUE(pager.WaitForPageComplete(vmo->GetKey(), ZX_TIME_INFINITE));
+
+  // Everything beyond the original size is dirty so should remain intact.
+  ASSERT_OK(vmo->vmo().get_info(ZX_INFO_VMO, &info, sizeof(info), nullptr, nullptr));
+  ASSERT_EQ(zx_system_get_page_size(), info.committed_bytes);
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, ranges, sizeof(ranges) / sizeof(zx_vmo_dirty_range_t)));
+
+  // Verify VMO contents in the dirty range.
+  fbl::Array<uint8_t> expected(new uint8_t[3 * zx_system_get_page_size()](),
+                               3 * zx_system_get_page_size());
+  memset(expected.get() + 2 * zx_system_get_page_size(), data, sizeof(data));
+  // We should be able to read the dirty range both through mappings and with a VMO read. This
+  // tree's CheckVmar reads |expected| from |offset| on, as CheckVmo does, where upstream's reads it
+  // from the start of the VMO.
+  ASSERT_TRUE(check_buffer_data(vmo, 1, 2, expected.get() + zx_system_get_page_size(), true));
+  ASSERT_TRUE(check_buffer_data(vmo, 1, 2, expected.get() + zx_system_get_page_size(), false));
+
+  // Can writeback the dirty ranges.
+  ASSERT_TRUE(pager.WritebackBeginPages(vmo, 1, 2));
+  ASSERT_TRUE(pager.WritebackEndPages(vmo, 1, 2));
+
+  // Upstream finds no more dirty pages here. Like F7, this tree cannot yet clean a range beyond
+  // supply_zero_offset_, as ResizeWriteback in pager-writeback.cpp shows, so the range stays dirty.
+  // TODO(OT-293): Expect no dirty ranges once writeback beyond supply_zero_offset_ is supported.
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, ranges, sizeof(ranges) / sizeof(zx_vmo_dirty_range_t)));
+
+  // No more requests.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+}
+
+// Tests that clean pages are decommitted on detach.
+TEST_WITH_AND_WITHOUT_TRAP_DIRTY(DecommitCleanOnDetach, 0) {
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, create_option, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+
+  // We have one committed page.
+  zx_info_vmo_t info;
+  ASSERT_OK(vmo->vmo().get_info(ZX_INFO_VMO, &info, sizeof(info), nullptr, nullptr));
+  ASSERT_EQ(zx_system_get_page_size(), info.committed_bytes);
+
+  // No dirty ranges.
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // Detach the VMO.
+  ASSERT_TRUE(pager.DetachVmo(vmo));
+  ASSERT_TRUE(pager.WaitForPageComplete(vmo->GetKey(), ZX_TIME_INFINITE));
+
+  // No dirty ranges.
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // No committed pages.
+  ASSERT_OK(vmo->vmo().get_info(ZX_INFO_VMO, &info, sizeof(info), nullptr, nullptr));
+  ASSERT_EQ(0, info.committed_bytes);
+
+  // No more requests.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+}
+
+// Tests that DIRTY requests cannot be generated after detach.
+VMO_VMAR_TEST(PagerWriteback, NoDirtyRequestsAfterDetach) {
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo1;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, ZX_VMO_TRAP_DIRTY, &vmo1));
+  ASSERT_TRUE(pager.SupplyPages(vmo1, 0, 1));
+
+  // Verify that no pages are dirty.
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo1, nullptr, 0));
+
+  // Detach the VMO.
+  ASSERT_TRUE(pager.DetachVmo(vmo1));
+  ASSERT_TRUE(pager.WaitForPageComplete(vmo1->GetKey(), ZX_TIME_INFINITE));
+
+  // Try to write to the VMO. As we are starting with a clean page, this would have generated a
+  // DIRTY request pre-detach, but will now fail.
+  if (check_vmar) {
+    TestThread t1([vmo1]() -> bool {
+      auto ptr = reinterpret_cast<uint8_t*>(vmo1->GetBaseAddr());
+      *ptr = 0xaa;
+      return true;
+    });
+    ASSERT_TRUE(t1.Start());
+    ASSERT_TRUE(t1.WaitForCrash(vmo1->GetBaseAddr(), ZX_ERR_BAD_STATE));
+  } else {
+    uint8_t data = 0xaa;
+    ASSERT_EQ(ZX_ERR_BAD_STATE, vmo1->vmo().write(&data, 0, sizeof(data)));
+  }
+
+  // No more requests.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo1, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo1, 0, &offset, &length));
+
+  // No pages are dirty still.
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo1, nullptr, 0));
+
+  // Try again but this time with an AwaitingClean page, which would also have generated a DIRTY
+  // request before the detach.
+  Vmo* vmo2;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, ZX_VMO_TRAP_DIRTY, &vmo2));
+  ASSERT_TRUE(pager.SupplyPages(vmo2, 0, 1));
+  ASSERT_TRUE(pager.DirtyPages(vmo2, 0, 1));
+
+  // Verify that the page is dirty.
+  zx_vmo_dirty_range_t range = {.offset = 0, .length = 1, .options = 0};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo2, &range, 1));
+
+  // Being writeback, putting the page in AwaitingClean.
+  ASSERT_TRUE(pager.WritebackBeginPages(vmo2, 0, 1));
+
+  // Detach the VMO.
+  ASSERT_TRUE(pager.DetachVmo(vmo2));
+  ASSERT_TRUE(pager.WaitForPageComplete(vmo2->GetKey(), ZX_TIME_INFINITE));
+
+  // Try to write to the VMO. This will fail.
+  if (check_vmar) {
+    TestThread t2([vmo2]() -> bool {
+      auto ptr = reinterpret_cast<uint8_t*>(vmo2->GetBaseAddr());
+      *ptr = 0xaa;
+      return true;
+    });
+    ASSERT_TRUE(t2.Start());
+    ASSERT_TRUE(t2.WaitForCrash(vmo2->GetBaseAddr(), ZX_ERR_BAD_STATE));
+  } else {
+    uint8_t data = 0xaa;
+    ASSERT_EQ(ZX_ERR_BAD_STATE, vmo2->vmo().write(&data, 0, sizeof(data)));
+  }
+
+  // The page is still dirty (AwaitingClean, but not clean yet).
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo2, &range, 1));
+
+  // End the writeback. This should clean the page.
+  ASSERT_TRUE(pager.WritebackEndPages(vmo2, 0, 1));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo2, nullptr, 0));
+
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo2, 0, &offset, &length));
+
+  // No more requests.
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo2, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo2, 0, &offset, &length));
+}
+
+// Tests that detach with a pending DIRTY request fails the request.
+VMO_VMAR_TEST(PagerWriteback, DetachWithPendingDirtyRequest) {
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, ZX_VMO_TRAP_DIRTY, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+
+  // We have one committed page.
+  zx_info_vmo_t info;
+  ASSERT_OK(vmo->vmo().get_info(ZX_INFO_VMO, &info, sizeof(info), nullptr, nullptr));
+  ASSERT_EQ(zx_system_get_page_size(), info.committed_bytes);
+
+  // Try to write.
+  TestThread t([vmo, check_vmar]() -> bool {
+    uint8_t data = 0xaa;
+    if (check_vmar) {
+      auto ptr = reinterpret_cast<uint8_t*>(vmo->GetBaseAddr());
+      *ptr = data;
+      return true;
+    }
+    return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_ERR_BAD_STATE;
+  });
+  ASSERT_TRUE(t.Start());
+
+  // Wait for the dirty request.
+  ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+
+  // Detach the VMO.
+  ASSERT_TRUE(pager.DetachVmo(vmo));
+  ASSERT_TRUE(pager.WaitForPageComplete(vmo->GetKey(), ZX_TIME_INFINITE));
+
+  // The thread should terminate.
+  if (check_vmar) {
+    ASSERT_TRUE(t.WaitForCrash(vmo->GetBaseAddr(), ZX_ERR_BAD_STATE));
+  } else {
+    ASSERT_TRUE(t.Wait());
+  }
+
+  // Verify that no pages are dirty.
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // No pages are committed.
+  ASSERT_OK(vmo->vmo().get_info(ZX_INFO_VMO, &info, sizeof(info), nullptr, nullptr));
+  ASSERT_EQ(0, info.committed_bytes);
+
+  // No more requests.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+}
+
+// Tests that resolving (or failing) a DIRTY request after the VMO is detached fails.
+TEST(PagerWriteback, ResolveDirtyRequestAfterDetach) {
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, ZX_VMO_TRAP_DIRTY, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+
+  TestThread t([vmo]() -> bool {
+    uint8_t data = 0xaa;
+    return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_ERR_BAD_STATE;
+  });
+  ASSERT_TRUE(t.Start());
+
+  ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+
+  // Detach the VMO.
+  ASSERT_TRUE(pager.DetachVmo(vmo));
+  ASSERT_TRUE(pager.WaitForPageComplete(vmo->GetKey(), ZX_TIME_INFINITE));
+
+  // The write should fail.
+  ASSERT_TRUE(t.Wait());
+
+  // No more requests seen.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+
+  // This should fail.
+  ASSERT_FALSE(pager.FailPages(vmo, 0, 1));
+
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+
+  // Dirtying the page should fail as well.
+  ASSERT_FALSE(pager.DirtyPages(vmo, 0, 1));
+
+  // The page was not dirtied.
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // No more requests.
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+}
+
 
 }  // namespace pager_tests
