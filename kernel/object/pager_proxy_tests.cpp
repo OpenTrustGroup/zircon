@@ -116,6 +116,20 @@ bool close_pager_first_test() {
     END_TEST;
 }
 
+// The port closes while the COMPLETE packet is still queued on it. The port frees the packet, which
+// hands it back to the proxy as a read would, outside the port's lock.
+bool close_port_with_complete_queued_test() {
+    BEGIN_TEST;
+    PagerFixture f;
+    ASSERT_TRUE(MakePagerVmo(&f), "");
+    f.vmo.reset();
+    f.port->on_zero_handles();
+    EXPECT_EQ(1, f.port->ref_count_debug(), "freeing the packet let the proxy go");
+    ClosePager(&f);
+    f.port.reset();
+    END_TEST;
+}
+
 }  // namespace
 
 UNITTEST_START_TESTCASE(pager_proxy_tests)
@@ -123,4 +137,5 @@ UNITTEST("detach_then_close_pager", detach_then_close_pager_test)
 UNITTEST("destroy_then_close_pager", destroy_then_close_pager_test)
 UNITTEST("read_complete_then_close_pager", read_complete_then_close_pager_test)
 UNITTEST("close_pager_first", close_pager_first_test)
+UNITTEST("close_port_with_complete_queued", close_port_with_complete_queued_test)
 UNITTEST_END_TESTCASE(pager_proxy_tests, "pager_proxy", "PagerProxy lifetime tests");

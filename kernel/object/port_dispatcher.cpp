@@ -199,9 +199,27 @@ void PortDispatcher::on_zero_handles() {
             get_lock()->Acquire();
         }
 
-        // Free any queued packets.
+        // Free any queued packets. Free an ephemeral packet outside the lock, as upstream's main
+        // branch does: its allocator gets control back and may take locks of its own. A PagerProxy
+        // takes its own lock in Free and may queue its next packet from there, and holds that lock
+        // when it queues a packet here, so freeing under this lock could deadlock against it or
+        // against itself. F7 frees only the default allocator's packets this way and does not tell
+        // any other allocator its packet is gone, which leaves a PagerProxy waiting for it forever.
+        //
+        // A packet with a handle stays freed under the lock, as before: a hypervisor trap's
+        // packets name the trap's packet allocator as their handle, and the trap's destructor
+        // takes them back with CancelQueued before it frees that allocator, which relies on the
+        // lock covering both the pop here and the Free.
         while (!packets_.is_empty()) {
-            FreePacket(packets_.pop_front());
+            PortPacket* port_packet = packets_.pop_front();
+            if (port_packet->observer == nullptr && port_packet->is_ephemeral() &&
+                port_packet->handle == nullptr) {
+                get_lock()->Release();
+                port_packet->Free();
+                get_lock()->Acquire();
+            } else {
+                FreePacket(port_packet);
+            }
         }
     }
 }
