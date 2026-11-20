@@ -1507,6 +1507,55 @@ static bool vmo_dirty_pages_with_hints_test() {
     END_TEST;
 }
 
+static size_t pager_backed_total(const PageQueues::Counts& counts) {
+    size_t total = 0;
+    for (size_t count : counts.pager_backed) {
+        total += count;
+    }
+    return total;
+}
+
+// Tests that the queue counts report the Dirty pager backed queue, which a later upstream release
+// added to them. A queue of the test's own keeps the counts free of the running system's pages.
+static bool page_queues_dirty_count_test() {
+    BEGIN_TEST;
+
+    // Any VMO serves as the backlink; the queues only record it.
+    fbl::RefPtr<VmObject> vmo;
+    ASSERT_EQ(ZX_OK, VmObjectPaged::Create(PMM_ALLOC_FLAG_ANY, PAGE_SIZE, &vmo), "");
+    VmObjectPaged* object = static_cast<VmObjectPaged*>(vmo.get());
+
+    paddr_t pa;
+    vm_page_t* page = pmm_alloc_page(PMM_ALLOC_FLAG_ANY, &pa);
+    ASSERT_NONNULL(page, "");
+    // Make it an object page with no owner yet, as a VMO does before it queues one.
+    page->state = VM_PAGE_STATE_OBJECT;
+    page->flags = 0;
+    page->object.pin_count = 0;
+    page->object.always_need = 0;
+    page->object.clear_object();
+    page->object.page_queue_priv.store(0);
+
+    PageQueues pq;
+    pq.SetPagerBacked(page, object, 0);
+    EXPECT_EQ(1u, pager_backed_total(pq.QueueCounts()), "");
+    EXPECT_EQ(0u, pq.QueueCounts().pager_backed_dirty, "");
+
+    pq.MoveToPagerBackedDirty(page, object, 0);
+    EXPECT_EQ(0u, pager_backed_total(pq.QueueCounts()), "");
+    EXPECT_EQ(1u, pq.QueueCounts().pager_backed_dirty, "");
+    EXPECT_TRUE(pq.DebugPageIsPagerBackedDirty(page), "");
+
+    pq.MoveToPagerBacked(page, object, 0);
+    EXPECT_EQ(1u, pager_backed_total(pq.QueueCounts()), "");
+    EXPECT_EQ(0u, pq.QueueCounts().pager_backed_dirty, "");
+
+    pq.Remove(page);
+    pmm_free_page(page);
+
+    END_TEST;
+}
+
 // Tests the ways this tree dirties a page that upstream's tests above do not reach. A write that
 // replaces a zero marker, and a write past the boundary up to which the pager supplies content,
 // both commit a page that starts out dirty, and it goes to the Dirty queue. A write to an
@@ -1707,6 +1756,7 @@ VM_UNITTEST(vmo_dirty_pages_test)
 VM_UNITTEST(vmo_dirty_pages_writeback_test)
 VM_UNITTEST(vmo_dirty_pages_with_hints_test)
 VM_UNITTEST(vmo_dirty_queue_placement_test)
+VM_UNITTEST(page_queues_dirty_count_test)
 #endif
 VM_UNITTEST(arch_noncontiguous_map)
 // Uncomment for debugging

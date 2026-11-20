@@ -246,6 +246,7 @@ void PageQueues::Dump() {
   uint64_t lru_gen;
   size_t counts[kNumPagerBacked] = {};
   size_t inactive_count;
+  size_t dirty;
   zx_time_t last_age_time;
   AgeReason last_age_reason;
   ActiveInactiveCounts activeinactive;
@@ -255,6 +256,7 @@ void PageQueues::Dump() {
     lru_gen = lru_gen_.load(ktl::memory_order_relaxed);
     inactive_count =
         page_queue_counts_[PageQueuePagerBackedDontNeed].load(ktl::memory_order_relaxed);
+    dirty = page_queue_counts_[PageQueuePagerBackedDirty].load(ktl::memory_order_relaxed);
     for (uint32_t i = 0; i < kNumPagerBacked; i++) {
       counts[i] = page_queue_counts_[PageQueuePagerBackedBase + i].load(ktl::memory_order_relaxed);
     }
@@ -306,9 +308,10 @@ void PageQueues::Dump() {
   printf("pq: MRU generation is %" PRIu64 " set %" PRId64 ".%" PRId64
          "s ago due to \"%s\", LRU generation is %" PRIu64 "\n",
          mru_gen, age_sec, age_nsec, string_from_age_reason(last_age_reason), lru_gen);
-  printf("pq: Pager buckets %s evict first: %zu, %s active/inactive totals: %zu/%zu\n", buf,
-         inactive_count, activeinactive.cached ? "cached" : "live", activeinactive.active,
-         activeinactive.inactive);
+  printf("pq: Pager buckets %s evict first: %zu\n", buf, inactive_count);
+  printf("pq: %s active/inactive totals: %zu/%zu dirty: %zu\n",
+         activeinactive.cached ? "cached" : "live", activeinactive.active, activeinactive.inactive,
+         dirty);
 }
 
 // This runs the aging thread. Aging, unlike lru processing, scanning or eviction, requires very
@@ -1081,6 +1084,8 @@ PageQueues::Counts PageQueues::QueueCounts() const {
   }
   counts.pager_backed_dont_need =
       page_queue_counts_[PageQueuePagerBackedDontNeed].load(ktl::memory_order_relaxed);
+  counts.pager_backed_dirty =
+      page_queue_counts_[PageQueuePagerBackedDirty].load(ktl::memory_order_relaxed);
   counts.unswappable = page_queue_counts_[PageQueueUnswappable].load(ktl::memory_order_relaxed);
   counts.wired = page_queue_counts_[PageQueueWired].load(ktl::memory_order_relaxed);
   counts.unswappable_zero_fork =

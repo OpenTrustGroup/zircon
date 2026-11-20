@@ -159,6 +159,7 @@ void scanner_print_stats() {
   }
   printf("[SCAN]: Found %lu user-pager backed pages in DontNeed queue\n",
          queue_counts.pager_backed_dont_need);
+  printf("[SCAN]: Found %lu dirty pager backed pages\n", queue_counts.pager_backed_dirty);
   printf("[SCAN]: Found %lu zero forked pages\n", queue_counts.unswappable_zero_fork);
 
   // [PORT-BLOCKED] Discardable VMOs need VmCowPages and the discard state it

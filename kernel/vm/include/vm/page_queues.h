@@ -304,6 +304,8 @@ class PageQueues {
   struct Counts {
     ktl::array<size_t, kNumPagerBacked> pager_backed = {0};
     size_t pager_backed_dont_need = 0;
+    // The Dirty pager backed queue, counted as a later upstream release does.
+    size_t pager_backed_dirty = 0;
     size_t unswappable = 0;
     size_t wired = 0;
     size_t unswappable_zero_fork = 0;
@@ -311,6 +313,7 @@ class PageQueues {
     bool operator==(const Counts& other) const {
       return pager_backed == other.pager_backed &&
              pager_backed_dont_need == other.pager_backed_dont_need &&
+             pager_backed_dirty == other.pager_backed_dirty &&
              unswappable == other.unswappable && wired == other.wired &&
              unswappable_zero_fork == other.unswappable_zero_fork;
     }
