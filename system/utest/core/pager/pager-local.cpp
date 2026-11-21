@@ -1133,6 +1133,84 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(PinForWrite, 0) {
   ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
 }
 
+// Tests that a pin for writing asks the pager once per run rather than once per page: one DIRTY
+// request for the pages already there, then one READ request for the missing pages after them,
+// then one DIRTY request for those, as upstream's pin does.
+TEST_WITH_AND_WITHOUT_TRAP_DIRTY(PinForWriteBatchesRequests, 0) {
+  // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
+  if (!&get_root_resource) {
+    printf("Root resource not available, skipping\n");
+    return;
+  }
+
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  constexpr uint64_t kPages = 8;
+  constexpr uint64_t kSupplied = 3;
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(kPages, create_option, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, kSupplied));
+
+  zx::pmt pmt;
+  // Declared before the thread, so that it runs once the thread has been joined.
+  auto unpin = fbl::MakeAutoCall([&pmt]() {
+    if (pmt) {
+      pmt.unpin();
+    }
+  });
+  TestThread t([&pmt, vmo]() -> bool {
+    zx::handle iommu;
+    zx::bti bti;
+    zx_iommu_desc_dummy_t desc;
+    if (zx_iommu_create(get_root_resource(), ZX_IOMMU_TYPE_DUMMY, &desc, sizeof(desc),
+                        iommu.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    if (zx_bti_create(iommu.get(), 0, 0xdeadbeef, bti.reset_and_get_address()) != ZX_OK) {
+      return false;
+    }
+    zx_paddr_t addr[kPages];
+    return bti.pin(ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE, vmo->vmo(), 0,
+                   kPages * zx_system_get_page_size(), addr, kPages, &pmt) == ZX_OK;
+  });
+
+  // However the test ends, whatever the pin still waits for fails before the thread is joined.
+  auto fail = fbl::MakeAutoCall([&pager, vmo]() { pager.FailPages(vmo, 0, kPages); });
+
+  ASSERT_TRUE(t.Start());
+
+  uint64_t offset, length;
+  if (create_option & ZX_VMO_TRAP_DIRTY) {
+    ASSERT_TRUE(pager.GetPageDirtyRequest(vmo, ZX_TIME_INFINITE, &offset, &length));
+    ASSERT_EQ(0u, offset);
+    ASSERT_EQ(kSupplied, length);
+    ASSERT_TRUE(pager.DirtyPages(vmo, 0, kSupplied));
+  }
+
+  ASSERT_TRUE(pager.GetPageReadRequest(vmo, ZX_TIME_INFINITE, &offset, &length));
+  ASSERT_EQ(kSupplied, offset);
+  ASSERT_EQ(kPages - kSupplied, length);
+  ASSERT_TRUE(pager.SupplyPages(vmo, kSupplied, kPages - kSupplied));
+
+  if (create_option & ZX_VMO_TRAP_DIRTY) {
+    ASSERT_TRUE(pager.GetPageDirtyRequest(vmo, ZX_TIME_INFINITE, &offset, &length));
+    ASSERT_EQ(kSupplied, offset);
+    ASSERT_EQ(kPages - kSupplied, length);
+    ASSERT_TRUE(pager.DirtyPages(vmo, kSupplied, kPages - kSupplied));
+  }
+
+  ASSERT_TRUE(t.Wait());
+  fail.cancel();
+
+  zx_vmo_dirty_range_t range = {.offset = 0, .length = kPages, .options = 0};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // No more requests.
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+}
+
 // Tests that a page cannot be marked clean while it is pinned.
 TEST_WITH_AND_WITHOUT_TRAP_DIRTY(PinnedWriteback, 0) {
   // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
@@ -1873,8 +1951,6 @@ TEST(PagerWriteback, FailedPinWrite) {
 // Tests that a pin for writing that fails part of the way leaves every page unpinned, and dirty
 // only where the pager dirtied it. Ported from upstream's NotModifiedPartialFailedPinWrite
 // (4d21a3a590a9) without its checks of the VMO modified state, which this tree does not track.
-// Upstream asks to dirty both pages with one request; this tree asks once per page, so the test
-// answers two.
 TEST(PagerWriteback, PartialFailedPinWrite) {
   // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
   if (!&get_root_resource) {
@@ -1921,10 +1997,13 @@ TEST(PagerWriteback, PartialFailedPinWrite) {
 
   ASSERT_TRUE(t.Start());
 
-  // Dirty the first page but fail the second, and wait for the overall pin to fail.
-  ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
+  // We should see a DIRTY request for both pages.
+  ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 2, ZX_TIME_INFINITE));
+
+  // Dirty the first page but fail the second, and wait for the overall pin to fail. Upstream then
+  // sees a second request for the second page and fails that too; here failing part of a request
+  // fails all of it, so the first failure ends the pin.
   ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
-  ASSERT_TRUE(pager.WaitForPageDirty(vmo, 1, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.FailPages(vmo, 1, 1));
   ASSERT_TRUE(t.WaitForFailure());
 

@@ -2217,7 +2217,7 @@ zx_status_t VmObjectPaged::Pin(uint64_t offset, uint64_t len) {
 // the same hold of the VMO lock, so that nothing can take a page between its commit and its pin
 // and every wait for a pager leaves the pinned prefix behind. Here the range is first committed
 // as CommitRange does, batching pager requests, unless the pin is for writing the pager's own
-// pages, which goes page by page as explained below; then each page is committed again if
+// pages, which CommitRangePinnedForWrite handles; then each page is committed again if
 // something has taken it since -- the scanner returning a zero page to a marker, or the evictor
 // reclaiming a pager page -- and pinned under the same hold of the lock. The pinned prefix only
 // grows, so the loop ends even under eviction pressure.
@@ -2232,84 +2232,175 @@ zx_status_t VmObjectPaged::CommitRangePinned(uint64_t offset, uint64_t len, bool
         return ZX_ERR_OUT_OF_RANGE;
     }
 
-    // Committing the whole range first batches the reads a missing range needs. A pin for writing
-    // of the pager's own pages goes page by page instead, as upstream's does: each page is dirtied
-    // as soon as it is pinned, so the pager is asked to dirty the pages already there before it is
-    // asked to read in the ones after them, rather than after a read it has not answered yet. The
-    // page source is set when the VMO is created and kept until it is destroyed.
-    //
-    // Unlike upstream, which reads in and dirties each committed run of pages with one request,
-    // this asks the pager once per page, so a large write pin of a range the pager has not supplied
-    // costs a round trip per page for the reads, and one per page for the dirty transitions where
-    // the source traps them.
-    zx_status_t status = ZX_OK;
-    if (!write || !page_source_) {
-        status = CommitRange(offset, len, nullptr);
-        if (status != ZX_OK) {
-            return status;
-        }
+    // A pin for writing of the pager's own pages has to dirty them, and goes run by run instead,
+    // as upstream's does. The page source is set when the VMO is created and kept until it is
+    // destroyed.
+    if (write && page_source_) {
+        return CommitRangePinnedForWrite(offset, end);
+    }
+
+    // Committing the whole range first batches the reads a missing range needs.
+    zx_status_t status = CommitRange(offset, len, nullptr);
+    if (status != ZX_OK) {
+        return status;
     }
 
     LazyPageRequest page_request;
-    // The pages from |offset| to |pinned_end| are pinned. A pin for writing also dirties each page
-    // once it is pinned, as upstream does, and the pages up to |dirtied_end| have been: whoever
-    // pinned them may write to them without a fault the kernel would see, so the pager has to be
-    // told, and has to keep them, before that can happen. A wait for the pager leaves the pages
+    // The pages from |offset| to |pinned_end| are pinned. A wait for the pager leaves the pages
     // already pinned pinned, so none of them can go away meanwhile, and the loop goes on from where
     // it left off.
     uint64_t pinned_end = offset;
-    uint64_t dirtied_end = offset;
     lock_.Acquire();
-    while (dirtied_end < end) {
+    while (pinned_end < end) {
         if (end > size_) {
             status = ZX_ERR_OUT_OF_RANGE;
             break;
         }
-        if (pinned_end == dirtied_end) {
-            status = GetPageLocked(pinned_end, VMM_PF_FLAG_SW_FAULT | VMM_PF_FLAG_WRITE,
-                                   DirtyTrackingAction::None, nullptr, &page_request, nullptr,
-                                   nullptr);
+        status = GetPageLocked(pinned_end, VMM_PF_FLAG_SW_FAULT | VMM_PF_FLAG_WRITE,
+                               DirtyTrackingAction::None, nullptr, &page_request, nullptr,
+                               nullptr);
+        if (status == ZX_ERR_SHOULD_WAIT) {
+            lock_.Release();
+            status = page_request->Wait();
+            lock_.Acquire();
+            if (status != ZX_OK) {
+                break;
+            }
+            continue;
+        }
+        if (status != ZX_OK) {
+            break;
+        }
+        status = PinLocked(pinned_end, PAGE_SIZE);
+        if (status != ZX_OK) {
+            break;
+        }
+        pinned_end += PAGE_SIZE;
+    }
+    if (status != ZX_OK && pinned_end > offset) {
+        UnpinLocked(offset, pinned_end - offset);
+    }
+    lock_.Release();
+    return status;
+}
+
+// Commits, pins and dirties [offset, end) for a pin for writing, as upstream's
+// CommitRangeInternal does from F8 on. The run of pages already there from where the pin has got
+// to is pinned and dirtied as a whole, with one DIRTY request where the source traps dirty
+// transitions; only then are the missing pages after it read in, with one batched READ request
+// for the whole missing run, and the loop goes on with them. So the pager is asked to dirty the
+// pages already there before it is asked to read in the ones after them, rather than after a read
+// it has not answered yet, and a range it has not supplied costs a round trip per run rather than
+// per page.
+//
+// Whoever pinned the pages may write to them without a fault the kernel would see, so the pager has
+// to be told, and has to keep them, before the pin returns. A wait for the pager leaves the pages
+// already pinned pinned, so none of them can go away meanwhile.
+zx_status_t VmObjectPaged::CommitRangePinnedForWrite(uint64_t offset, uint64_t end) {
+    canary_.Assert();
+    DEBUG_ASSERT(page_source_);
+
+    // Reads of consecutive missing pages are batched into one request, as CommitRange batches
+    // them. The dirty request for a pinned run goes through a request of its own, as a write's
+    // does. A dirty transition that committing a marker, or a page at or beyond
+    // supply_zero_offset_, asks for goes through |read_request| when no batch is pending, as in
+    // CommitRange.
+    LazyPageRequest read_request(true);
+    LazyPageRequest dirty_request;
+    zx_status_t status = ZX_OK;
+    // The pages from |offset| to |pinned_end| are pinned, and dirtied where the source preserves
+    // page content.
+    uint64_t pinned_end = offset;
+    lock_.Acquire();
+    while (pinned_end < end) {
+        if (end > size_) {
+            status = ZX_ERR_OUT_OF_RANGE;
+            break;
+        }
+
+        // The run of pages already there. A marker is not a page: committing it for a write
+        // replaces it with one, which needs a dirty transition of its own.
+        uint64_t run_end = pinned_end;
+        while (run_end < end && page_list_.GetPage(run_end)) {
+            run_end += PAGE_SIZE;
+        }
+
+        if (run_end == pinned_end) {
+            // The next page is missing. Commit it, and batch the reads of the missing pages after
+            // it, up to the next page that is there. A marker, or a page at or beyond
+            // supply_zero_offset_, may need a dirty request, which cannot share the request with
+            // a pending batch of reads, so the batch stops there, as in CommitRange.
+            bool batch_pending = false;
+            for (uint64_t o = pinned_end; o < end; o += PAGE_SIZE) {
+                const VmPageOrMarker* slot = page_list_.Lookup(o);
+                if (slot && slot->IsPage()) {
+                    break;
+                }
+                if (batch_pending && (o >= supply_zero_offset_ || (slot && slot->IsMarker()))) {
+                    break;
+                }
+                status = GetPageLocked(o, VMM_PF_FLAG_SW_FAULT | VMM_PF_FLAG_WRITE,
+                                       DirtyTrackingAction::None, nullptr, &read_request,
+                                       nullptr, nullptr);
+                if (status == ZX_ERR_NEXT) {
+                    batch_pending = true;
+                    continue;
+                }
+                // The page is there now, or the pager has to be asked for it, or it failed; any
+                // failure already sent whatever was batched.
+                batch_pending = false;
+                break;
+            }
+            if (batch_pending) {
+                status = GetRootPageSourceLocked()->FinalizeRequest(read_request.get());
+            }
             if (status == ZX_ERR_SHOULD_WAIT) {
                 lock_.Release();
-                status = page_request->Wait();
+                status = read_request->Wait();
+                lock_.Acquire();
+            } else if (status == ZX_OK && !page_list_.GetPage(pinned_end)) {
+                // A commit that succeeded without asking the pager left a page there. Fail
+                // rather than go round again if it did not.
+                DEBUG_ASSERT(false);
+                status = ZX_ERR_BAD_STATE;
+            }
+            if (status != ZX_OK) {
+                break;
+            }
+            continue;
+        }
+
+        status = PinLocked(pinned_end, run_end - pinned_end);
+        if (status != ZX_OK) {
+            break;
+        }
+        if (is_source_preserving_page_content()) {
+            // A source that traps dirty transitions is asked first, as a write would ask it, for
+            // each run of clean pages in the pinned run; once it has dirtied them all there is
+            // nothing left to ask. The pages are pinned, so they are still there afterwards and
+            // stay in the Wired queue.
+            while ((status = PrepareForWriteLocked(pinned_end, run_end - pinned_end,
+                                                   &dirty_request)) == ZX_ERR_SHOULD_WAIT) {
+                lock_.Release();
+                status = dirty_request->Wait();
                 lock_.Acquire();
                 if (status != ZX_OK) {
                     break;
                 }
-                continue;
             }
             if (status != ZX_OK) {
+                UnpinLocked(pinned_end, run_end - pinned_end);
                 break;
             }
-            status = PinLocked(pinned_end, PAGE_SIZE);
-            if (status != ZX_OK) {
-                break;
-            }
-            pinned_end += PAGE_SIZE;
-        }
-        if (write && is_source_preserving_page_content()) {
-            // A source that traps dirty transitions is asked first, as a write would ask it.
-            status = PrepareForWriteLocked(dirtied_end, PAGE_SIZE, &page_request);
-            if (status == ZX_ERR_SHOULD_WAIT) {
-                lock_.Release();
-                status = page_request->Wait();
-                lock_.Acquire();
-                if (status != ZX_OK) {
-                    break;
+            for (uint64_t o = pinned_end; o < run_end; o += PAGE_SIZE) {
+                vm_page_t* p = page_list_.GetPage(o);
+                DEBUG_ASSERT(p);
+                if (!vm_page_is_dirty(p)) {
+                    MarkPageDirtyLocked(p, o);
                 }
-                continue;
-            }
-            if (status != ZX_OK) {
-                break;
-            }
-            // The page is pinned, so it is still there and stays in the Wired queue.
-            vm_page_t* p = page_list_.GetPage(dirtied_end);
-            DEBUG_ASSERT(p);
-            if (!vm_page_is_dirty(p)) {
-                MarkPageDirtyLocked(p, dirtied_end);
             }
         }
-        dirtied_end += PAGE_SIZE;
+        pinned_end = run_end;
     }
     if (status != ZX_OK && pinned_end > offset) {
         UnpinLocked(offset, pinned_end - offset);

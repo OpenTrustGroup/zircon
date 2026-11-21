@@ -223,6 +223,8 @@ private:
     void AddPageToArray(size_t index, vm_page_t* p);
 
     zx_status_t PinLocked(uint64_t offset, uint64_t len) TA_REQ(lock_);
+    // CommitRangePinned's path for a pin for writing of a VMO with a page source.
+    zx_status_t CommitRangePinnedForWrite(uint64_t offset, uint64_t end) TA_EXCL(lock_);
     void UnpinLocked(uint64_t offset, uint64_t len) TA_REQ(lock_);
 
     // internal check if any pages in a range are pinned
