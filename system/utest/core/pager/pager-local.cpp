@@ -437,6 +437,14 @@ TEST(PagerLocal, DetachKeepsPinnedPage) {
   ASSERT_EQ(page_size, CommittedBytes(vmo->vmo()));
 
   ASSERT_OK(pmt.unpin());
+
+  // The unpin leaves the page too, still readable, until it is evicted like any clean page. A
+  // read of the page the detach freed still fails. Nothing should evict in between: the kernel
+  // evicts by itself only when memory runs low, and the tests that ask for an eviction wait for it.
+  ASSERT_EQ(page_size, CommittedBytes(vmo->vmo()));
+  ASSERT_TRUE(vmo->CheckVmo(0, 1));
+  uint8_t data;
+  ASSERT_EQ(ZX_ERR_BAD_STATE, vmo->vmo().read(&data, page_size, sizeof(data)));
 }
 
 // Tests that the pager is told a VMO is complete only once the VMO is gone, not when its last
