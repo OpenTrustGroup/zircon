@@ -368,6 +368,13 @@ class PageRequest : public fbl::WAVLTreeContainable<PageRequest*>,
   fbl::RefPtr<PageSource> src_;
   // Event signaled when the request is fulfilled.
   Event event_{EVENT_FLAG_AUTOUNSIGNAL};
+  // The status the request was completed with, which Wait() returns. This kernel's Event drops
+  // the status it is signaled with when nobody is waiting yet: the wait that follows then returns
+  // ZX_OK. A request failed between the requester dropping its locks and calling Wait() would
+  // then look fulfilled, and the requester would ask for the same page again. Written before the
+  // event is signaled and read after the wait on it returns; the event's own lock (the thread
+  // lock, taken by both) orders the two.
+  zx_status_t complete_status_ = ZX_OK;
   // PageRequests are active if offset_ is not UINT64_MAX. In an inactive request, the
   // only other valid field is src_. Whilst a request is with a PageProvider (i.e. SendAsyncRequest
   // has been called), these fields must be kept constant so the PageProvider can read them. Once

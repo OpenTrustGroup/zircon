@@ -378,10 +378,12 @@ void PageSource::CompleteRequestLocked(PageRequest* request, zx_status_t status)
     VM_KTRACE_FLOW_BEGIN(1, "page_request_signal", reinterpret_cast<uintptr_t>(waiter));
     DEBUG_ASSERT(!waiter->provider_owned_);
     waiter->offset_ = UINT64_MAX;
+    waiter->complete_status_ = status;
     waiter->event_.Signal(status);
   }
   VM_KTRACE_FLOW_BEGIN(1, "page_request_signal", reinterpret_cast<uintptr_t>(request));
   request->offset_ = UINT64_MAX;
+  request->complete_status_ = status;
   request->event_.Signal(status);
 }
 
@@ -498,6 +500,7 @@ void PageRequest::Init(fbl::RefPtr<PageSource> src, uint64_t offset, page_reques
   src_ = ktl::move(src);
 
   event_.Unsignal();
+  complete_status_ = ZX_OK;
 }
 
 zx_status_t PageRequest::Wait() {
@@ -505,6 +508,11 @@ zx_status_t PageRequest::Wait() {
   VM_KTRACE_DURATION(1, "page_request_wait", offset_, len_);
   zx_status_t status = src_->page_provider_->WaitOnEvent(&event_);
   VM_KTRACE_FLOW_END(1, "page_request_signal", reinterpret_cast<uintptr_t>(this));
+  if (status == ZX_OK) {
+    // The event may have been signaled before this thread waited, and lost the status it was
+    // signaled with; the one the request was completed with is kept here.
+    status = complete_status_;
+  }
   if (status != ZX_OK && !PageSource::IsValidInternalFailureCode(status)) {
     src_->CancelRequest(this);
   }

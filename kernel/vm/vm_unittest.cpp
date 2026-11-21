@@ -8,6 +8,7 @@
 #include <err.h>
 #include <fbl/alloc_checker.h>
 #include <fbl/array.h>
+#include <fbl/auto_call.h>
 #include <lib/unittest/unittest.h>
 #include <vm/physmap.h>
 #include <vm/vm.h>
@@ -1886,6 +1887,107 @@ static bool vmo_pin_for_write_test() {
     END_TEST;
 }
 
+// A page provider that takes requests and waits on their events as the pager proxy does, without
+// a pager behind it: the test completes the requests itself.
+class AsyncStubPageProvider : public PageProvider {
+public:
+    const PageSourceProperties& properties() const override { return properties_; }
+    PageRequest* sent() const { return sent_; }
+
+private:
+    bool GetPageSync(uint64_t offset, VmoDebugInfo vmo_debug_info, vm_page_t** const page_out,
+                     paddr_t* const pa_out) override {
+        return false;
+    }
+    void SendAsyncRequest(PageRequest* request) override { sent_ = request; }
+    void ClearAsyncRequest(PageRequest* request) override {
+        if (sent_ == request) {
+            sent_ = nullptr;
+        }
+    }
+    void SwapAsyncRequest(PageRequest* old, PageRequest* new_req) override {
+        if (sent_ == old) {
+            sent_ = new_req;
+        }
+    }
+    bool DebugIsPageOk(vm_page_t* page, uint64_t offset) override { return true; }
+    void OnDetach() override {}
+    void OnClose() override {}
+    // A bounded wait: a request that is never completed fails the test instead of hanging it.
+    zx_status_t WaitOnEvent(Event* event) override {
+        return event->Wait(current_time() + ZX_SEC(5));
+    }
+    void Dump() override {}
+    bool SupportsPageRequestType(page_request_type type) const override {
+        return type == page_request_type::READ;
+    }
+
+    PageSourceProperties properties_{
+        .is_user_pager = true,
+        .is_preserving_page_content = true,
+        .is_providing_specific_physical_pages = false,
+        .is_handling_free = false,
+    };
+    PageRequest* sent_ = nullptr;
+};
+
+// A request failed before its requester waits on it must still report the failure. The requester
+// drops its locks before it waits, and the pager can fail the request in between, so the event is
+// signaled while nobody waits on it. Before the fix this kernel's Event lost the status, Wait()
+// returned ZX_OK, and callers such as the ALWAYS_NEED loop asked for the failed page again.
+static bool page_request_failed_before_wait_test() {
+    BEGIN_TEST;
+
+    fbl::AllocChecker ac;
+    fbl::RefPtr<AsyncStubPageProvider> provider =
+        fbl::MakeRefCountedChecked<AsyncStubPageProvider>(&ac);
+    ASSERT_TRUE(ac.check(), "");
+    AsyncStubPageProvider* stub = provider.get();
+    fbl::RefPtr<PageSource> src = fbl::MakeRefCountedChecked<PageSource>(&ac, fbl::move(provider));
+    ASSERT_TRUE(ac.check(), "");
+    // ~PageSource asserts it was detached and closed, so do that on every way out.
+    auto cleanup = fbl::MakeAutoCall([&src]() {
+        src->Detach();
+        src->Close();
+    });
+
+    vm_page_t* page = nullptr;
+    paddr_t pa = 0;
+    const zx_status_t failures[] = {ZX_ERR_IO, ZX_ERR_NO_MEMORY};
+    for (zx_status_t failure : failures) {
+        // The second request for the same page waits on the first one's completion, from its
+        // overlap list, and must see the failure too.
+        PageRequest request;
+        PageRequest overlapping;
+        ASSERT_EQ(ZX_ERR_SHOULD_WAIT, src->GetPage(0, &request, VmoDebugInfo{}, &page, &pa), "");
+        ASSERT_EQ(&request, stub->sent(), "the request went to the provider");
+        ASSERT_EQ(ZX_ERR_SHOULD_WAIT,
+                  src->GetPage(0, &overlapping, VmoDebugInfo{}, &page, &pa), "");
+        ASSERT_EQ(&request, stub->sent(), "the overlapping request was not sent");
+
+        src->OnPagesFailed(0, PAGE_SIZE, failure);
+        EXPECT_EQ(failure, request.Wait(), "the failure survives a wait that comes after it");
+        EXPECT_EQ(failure, overlapping.Wait(), "and reaches the overlapping request");
+    }
+
+    // A request supplied before the wait still reads as fulfilled.
+    {
+        PageRequest request;
+        ASSERT_EQ(ZX_ERR_SHOULD_WAIT, src->GetPage(0, &request, VmoDebugInfo{}, &page, &pa), "");
+        src->OnPagesSupplied(0, PAGE_SIZE);
+        EXPECT_EQ(ZX_OK, request.Wait(), "");
+    }
+
+    // A request outstanding when the source detaches fails with ZX_ERR_BAD_STATE, also when it
+    // is waited on afterwards.
+    PageRequest request;
+    ASSERT_EQ(ZX_ERR_SHOULD_WAIT, src->GetPage(0, &request, VmoDebugInfo{}, &page, &pa), "");
+    src->Detach();
+    EXPECT_EQ(ZX_ERR_BAD_STATE, request.Wait(), "");
+
+    END_TEST;
+}
+
 #endif  // WITH_USER_PAGER
 
 // TODO(ZX-1431): The ARM code's error codes are always ZX_ERR_INTERNAL, so
@@ -2016,6 +2118,7 @@ VM_UNITTEST(vmo_pinning_dirty_state_test)
 VM_UNITTEST(vmo_pinning_writeback_and_anonymous_test)
 VM_UNITTEST(vmo_pin_for_write_test)
 VM_UNITTEST(page_queues_dirty_count_test)
+VM_UNITTEST(page_request_failed_before_wait_test)
 #endif
 VM_UNITTEST(arch_noncontiguous_map)
 // Uncomment for debugging
