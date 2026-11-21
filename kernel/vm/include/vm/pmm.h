@@ -75,11 +75,19 @@ paddr_t vaddr_to_paddr(const void* va);
 // paddr to vm_page_t
 vm_page_t* paddr_to_vm_page(paddr_t addr);
 
-// Forward declaration of the page queues; defined in vm/page_queues.h. The global
-// PageQueues singleton is exposed here (mirroring the pmm C accessors above) so
-// that the VM can classify pages by age for reclamation. Only the accessor is
-// declared here to avoid pulling the full page_queues.h into every pmm.h consumer.
+// Forward declaration of the page queues; defined in vm/page_queues.h. The VM
+// classifies pages by age for reclamation through the global PageQueues
+// singleton, and its accessor is here (mirroring the pmm C accessors above), so
+// that pmm.h consumers need not pull in the full page_queues.h.
 class PageQueues;
 
-// Returns the global page queues instance.
+// Returns the global page queues instance. Without the user pager it is
+// inline, returning the object in page_queues_disabled.cpp, so that the calls
+// through it compile away; the PageQueues methods are inline in
+// vm/page_queues.h then too.
+#if WITH_USER_PAGER
 PageQueues& pmm_page_queues();
+#else
+extern PageQueues g_page_queues_disabled;
+inline PageQueues& pmm_page_queues() { return g_page_queues_disabled; }
+#endif

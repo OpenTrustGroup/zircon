@@ -37,8 +37,9 @@ MODULE_SRCS += \
     $(LOCAL_DIR)/page_source.cpp \
 
 # The page queues, the evictor and the scanner leave the build together without
-# the user pager, replaced by the empty method bodies in page_queues_disabled.cpp
-# so that vm_page_list.cpp and vm_object_paged.cpp need no #ifdef. Without the
+# the user pager, replaced by empty inline methods in vm/page_queues.h and the
+# object in page_queues_disabled.cpp, so that vm_page_list.cpp and
+# vm_object_paged.cpp need no #ifdef and their calls compile away. Without the
 # pager no page is pager-backed, so the queues and the evictor have nothing to
 # do. The scanner's zero page de-duplication is not pager-specific, though: it
 # returns zero pages of any anonymous VMO to markers, and a kernel built without

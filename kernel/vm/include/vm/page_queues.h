@@ -721,4 +721,42 @@ class PageQueues {
   DECLARE_MUTEX(PageQueues) dont_need_processing_lock_;
 };
 
+#if !WITH_USER_PAGER
+// Without the user pager no page is ever pager-backed, so the queues stay empty
+// and page_queues.cpp is not built (see kernel/vm/rules.mk). The methods that
+// vm_page_list.cpp and vm_object_paged.cpp call are defined here, empty and
+// inline, rather than out of line in page_queues_disabled.cpp: the kernel is
+// built without LTO, so a call to an empty function in another file stays in
+// the code, a branch and a return per call on the page insert, free and fault
+// paths. Seen here, the calls and the reads that only feed them compile away.
+
+// pmm_page_queues() is inline in vm/pmm.h.
+
+inline bool PageQueues::RemoveIfQueued(vm_page_t* page) {
+  // Nothing was ever queued.
+  return false;
+}
+inline void PageQueues::SetUnswappable(vm_page_t* page) {}
+inline void PageQueues::SetPagerBacked(vm_page_t* page, VmObjectPaged* object,
+                                       uint64_t page_offset) {}
+inline void PageQueues::SetUnswappableZeroFork(vm_page_t* page, VmObjectPaged* object,
+                                               uint64_t page_offset) {}
+inline void PageQueues::MoveToUnswappableZeroFork(vm_page_t* page, VmObjectPaged* object,
+                                                  uint64_t page_offset) {}
+inline void PageQueues::Remove(vm_page_t* page) {}
+inline void PageQueues::MoveToPagerBackedDontNeed(vm_page_t* page) {}
+inline void PageQueues::MarkAccessed(vm_page_t* page) {}
+inline void PageQueues::MoveToPagerBacked(vm_page_t* page, VmObjectPaged* object,
+                                          uint64_t page_offset) {}
+inline void PageQueues::MoveToWired(vm_page_t* page) {}
+inline void PageQueues::MoveToWired(vm_page_t* page, VmObjectPaged* object,
+                                    uint64_t page_offset) {}
+inline void PageQueues::MoveToUnswappable(vm_page_t* page) {}
+inline void PageQueues::MoveToPagerBackedDirty(vm_page_t* page, VmObjectPaged* object,
+                                               uint64_t page_offset) {}
+inline bool PageQueues::DebugPageIsPagerBackedDirty(const vm_page_t* page) const {
+  return false;
+}
+#endif  // !WITH_USER_PAGER
+
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_PAGE_QUEUES_H_
