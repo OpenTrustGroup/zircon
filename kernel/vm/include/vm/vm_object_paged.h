@@ -313,10 +313,12 @@ private:
     uint64_t size_ TA_GUARDED(lock_) = 0;
     uint64_t parent_offset_ TA_GUARDED(lock_) = 0;
     // For a COW clone, the offset (in this object's space) below which pages may
-    // still be sourced from the parent. Set to the clone size at creation and
-    // only ever reduced when the parent shrinks, so a subsequently re-grown
-    // parent does not resurrect the clone's window into it. Unused (0) for
-    // objects without a parent.
+    // still be sourced from the parent: the window the clone was made with, so
+    // growing the clone does not show it more of the parent. For a pager-backed
+    // clone it is also clipped to what the parent shows at creation, and
+    // reduced when the parent shrinks (never raised), so a re-grown parent does
+    // not resurrect the window. An anonymous clone's is never reduced: within its
+    // window it follows the parent. Unused (0) for objects without a parent.
     uint64_t parent_limit_ TA_GUARDED(lock_) = 0;
     uint32_t pmm_alloc_flags_ TA_GUARDED(lock_) = PMM_ALLOC_FLAG_ANY;
     uint32_t cache_policy_ TA_GUARDED(lock_) = ARCH_MMU_FLAG_CACHED;

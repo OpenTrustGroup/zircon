@@ -5,7 +5,8 @@
 // found in the LICENSE file.
 
 // Behaviour a kernel built without WITH_USER_PAGER must keep from before the pager port, and the
-// upstream behaviour the port deliberately took instead. The cases run in either
+// upstream behaviour the port deliberately took instead (only where the earlier behaviour was
+// unsafe, as with zx_vmar_protect and a clone grown past its window below). The cases run in either
 // configuration; where the two differ, they tell them apart by whether zx_pager_create works.
 
 #include <stdbool.h>
@@ -63,8 +64,15 @@ static bool clone_of_clone_sees_middle_writes(void) {
     END_TEST;
 }
 
-// A clone grown past the range it was cloned from reads zeroes there, as upstream has it,
-// rather than the parent's content beyond that range.
+// An anonymous VMO's copy-on-write clone behaves as its parent does until it is written, within
+// the range it was cloned with, as ZX_VMO_CLONE_COPY_ON_WRITE promises and the kernel did before
+// the pager port. Upstream gave the guarantee up (its at-least-on-write children of anonymous VMOs
+// are snapshots); only a pager-backed VMO's clone has the weaker guarantee here, since the pager
+// may change the content anyway. pager-test's CloneShrinkGrowParent covers that side.
+
+// A clone grown past the range it was cloned from reads zeroes there rather than the parent's
+// content beyond that range, as upstream has had it since ZX-2294: a clone handed out for part of
+// a VMO must not show the rest. The earlier kernel showed the parent there.
 static bool clone_grown_past_range_reads_zero(void) {
     BEGIN_TEST;
 
@@ -81,20 +89,129 @@ static bool clone_grown_past_range_reads_zero(void) {
     END_TEST;
 }
 
-// Shrinking a parent cuts its clones' view of it for good: content the parent gains after
-// growing back is not seen through the cut, as upstream has it.
-static bool parent_shrink_severs_clone_view(void) {
+// The same with the clone's window at the very top of the offset space: growing the clone must
+// not make the kernel compute an offset into the parent that wraps around. The parent's bottom
+// page, where a wrapped offset would land, holds a sentinel.
+static bool clone_at_top_grown_reads_zero(void) {
     BEGIN_TEST;
 
     zx_handle_t a, b;
-    ASSERT_EQ(zx_vmo_create(2 * PAGE, 0, &a), ZX_OK, "");
-    ASSERT_EQ(zx_vmo_clone(a, ZX_VMO_CLONE_COPY_ON_WRITE, 0, 2 * PAGE, &b), ZX_OK, "");
-    ASSERT_EQ(zx_vmo_set_size(a, PAGE), ZX_OK, "");
-    ASSERT_EQ(zx_vmo_set_size(a, 2 * PAGE), ZX_OK, "");
-    uint8_t v = 'z';
-    ASSERT_EQ(zx_vmo_write(a, &v, PAGE, 1), ZX_OK, "");
-    EXPECT_EQ(read_byte(b, PAGE), 0, "");
+    ASSERT_EQ(zx_vmo_create(PAGE, 0, &a), ZX_OK, "");
+    uint8_t v = 's';
+    ASSERT_EQ(zx_vmo_write(a, &v, 0, 1), ZX_OK, "");
+    ASSERT_EQ(zx_vmo_clone(a, ZX_VMO_CLONE_COPY_ON_WRITE, UINT64_MAX - 2 * PAGE + 1, PAGE, &b),
+              ZX_OK, "");
+    ASSERT_EQ(zx_vmo_set_size(b, 3 * PAGE), ZX_OK, "");
+    EXPECT_EQ(read_byte(b, 2 * PAGE), 0, "");
 
+    zx_handle_close(b);
+    zx_handle_close(a);
+    END_TEST;
+}
+
+// Such a clone, grown and mapped, follows its parent through the mapping within its window: the
+// parent's shrink takes the mapping of the freed page with it, although the grown clone's end lies
+// past the top of the offset space, and what the parent writes after growing back shows through.
+// Past the window the clone reads zeroes throughout; the parent's bottom pages, where a wrapped
+// offset would land, hold sentinels.
+static bool clone_at_top_mapping_follows_parent_shrink(void) {
+    BEGIN_TEST;
+
+    const uint64_t size = 0 - (uint64_t)PAGE;
+    zx_handle_t a, b;
+    ASSERT_EQ(zx_vmo_create(size, 0, &a), ZX_OK, "");
+    uint8_t v = 's';
+    ASSERT_EQ(zx_vmo_write(a, &v, 0, 1), ZX_OK, "");
+    ASSERT_EQ(zx_vmo_write(a, &v, PAGE, 1), ZX_OK, "");
+    ASSERT_EQ(zx_vmo_clone(a, ZX_VMO_CLONE_COPY_ON_WRITE, size - PAGE, PAGE, &b), ZX_OK, "");
+    ASSERT_EQ(zx_vmo_set_size(b, 3 * PAGE), ZX_OK, "");
+    uintptr_t addr;
+    ASSERT_EQ(zx_vmar_map(zx_vmar_root_self(), 0, b, 0, 3 * PAGE, ZX_VM_FLAG_PERM_READ, &addr),
+              ZX_OK, "");
+    volatile uint8_t* p = (volatile uint8_t*)addr;
+
+    // From here on nothing returns early: a page left at the top of |a| would not be freed when
+    // |a| is destroyed (a VMO's teardown walks each page list node up to the node's end, which
+    // wraps for the node at the top of the offset space), so the test frees it itself below.
+    v = 'q';
+    EXPECT_EQ(zx_vmo_write(a, &v, size - PAGE, 1), ZX_OK, "");
+    EXPECT_EQ(p[0], 'q', "");
+    EXPECT_EQ(p[PAGE], 0, "past the window");
+    EXPECT_EQ(p[2 * PAGE], 0, "past the window");
+
+    EXPECT_EQ(zx_vmo_set_size(a, size - PAGE), ZX_OK, "");
+    EXPECT_EQ(p[0], 0, "the clone still maps the parent's freed page");
+
+    EXPECT_EQ(zx_vmo_set_size(a, size), ZX_OK, "");
+    v = 'r';
+    EXPECT_EQ(zx_vmo_write(a, &v, size - PAGE, 1), ZX_OK, "");
+    EXPECT_EQ(read_byte(b, 0), 'r', "");
+    EXPECT_EQ(p[0], 'r', "the clone's mapping does not follow the parent's write");
+    EXPECT_EQ(p[PAGE], 0, "past the window after the parent grew back");
+    EXPECT_EQ(p[2 * PAGE], 0, "past the window after the parent grew back");
+
+    EXPECT_EQ(zx_vmo_set_size(a, size - PAGE), ZX_OK, "");
+    zx_vmar_unmap(zx_vmar_root_self(), addr, 3 * PAGE);
+    zx_handle_close(b);
+    zx_handle_close(a);
+    END_TEST;
+}
+
+// A clone shrunk and grown back within its window sees the parent there again, as the parent is
+// now; and a clone of it follows the parent through it.
+static bool clone_shrink_regrow_sees_parent(void) {
+    BEGIN_TEST;
+
+    zx_handle_t a, b, c;
+    ASSERT_EQ(zx_vmo_create(2 * PAGE, 0, &a), ZX_OK, "");
+    uint8_t v = 'w';
+    ASSERT_EQ(zx_vmo_write(a, &v, PAGE, 1), ZX_OK, "");
+    ASSERT_EQ(zx_vmo_clone(a, ZX_VMO_CLONE_COPY_ON_WRITE, 0, 2 * PAGE, &b), ZX_OK, "");
+    ASSERT_EQ(zx_vmo_clone(b, ZX_VMO_CLONE_COPY_ON_WRITE, 0, 2 * PAGE, &c), ZX_OK, "");
+    EXPECT_EQ(zx_vmo_set_size(b, PAGE), ZX_OK, "");
+    EXPECT_EQ(zx_vmo_set_size(b, 2 * PAGE), ZX_OK, "");
+    EXPECT_EQ(read_byte(b, PAGE), 'w', "");
+    v = 'm';
+    EXPECT_EQ(zx_vmo_write(a, &v, PAGE, 1), ZX_OK, "");
+    EXPECT_EQ(read_byte(b, PAGE), 'm', "");
+    EXPECT_EQ(read_byte(c, PAGE), 'm', "the clone of the shrunk clone does not follow");
+
+    zx_handle_close(c);
+    zx_handle_close(b);
+    zx_handle_close(a);
+    END_TEST;
+}
+
+// A parent shrunk and grown back is followed by its clones within their windows: what it writes in
+// the regrown range is what they read, through zx_vmo_read and through a mapping made before the
+// shrink, and so does a clone of a clone.
+static bool parent_shrink_regrow_seen_by_clone(void) {
+    BEGIN_TEST;
+
+    zx_handle_t a, b, c;
+    ASSERT_EQ(zx_vmo_create(2 * PAGE, 0, &a), ZX_OK, "");
+    uint8_t v = 'x';
+    ASSERT_EQ(zx_vmo_write(a, &v, PAGE, 1), ZX_OK, "");
+    ASSERT_EQ(zx_vmo_clone(a, ZX_VMO_CLONE_COPY_ON_WRITE, 0, 2 * PAGE, &b), ZX_OK, "");
+    ASSERT_EQ(zx_vmo_clone(b, ZX_VMO_CLONE_COPY_ON_WRITE, 0, 2 * PAGE, &c), ZX_OK, "");
+    uintptr_t addr;
+    ASSERT_EQ(zx_vmar_map(zx_vmar_root_self(), 0, b, 0, 2 * PAGE, ZX_VM_FLAG_PERM_READ, &addr),
+              ZX_OK, "");
+    volatile uint8_t* p = (volatile uint8_t*)addr;
+    EXPECT_EQ(p[PAGE], 'x', "");
+
+    EXPECT_EQ(zx_vmo_set_size(a, PAGE), ZX_OK, "");
+    EXPECT_EQ(read_byte(b, PAGE), 0, "past the parent's end reads zero");
+    EXPECT_EQ(p[PAGE], 0, "");
+    EXPECT_EQ(zx_vmo_set_size(a, 2 * PAGE), ZX_OK, "");
+    v = 'z';
+    EXPECT_EQ(zx_vmo_write(a, &v, PAGE, 1), ZX_OK, "");
+    EXPECT_EQ(read_byte(b, PAGE), 'z', "");
+    EXPECT_EQ(p[PAGE], 'z', "");
+    EXPECT_EQ(read_byte(c, PAGE), 'z', "the clone of the clone does not follow");
+
+    zx_vmar_unmap(zx_vmar_root_self(), addr, 2 * PAGE);
+    zx_handle_close(c);
     zx_handle_close(b);
     zx_handle_close(a);
     END_TEST;
@@ -191,7 +308,10 @@ _Static_assert(sizeof(zx_exception_report_t) == 40, "zx_exception_report_t chang
 BEGIN_TEST_CASE(vmo_compat_tests)
 RUN_TEST(clone_of_clone_sees_middle_writes)
 RUN_TEST(clone_grown_past_range_reads_zero)
-RUN_TEST(parent_shrink_severs_clone_view)
+RUN_TEST(clone_at_top_grown_reads_zero)
+RUN_TEST(clone_at_top_mapping_follows_parent_shrink)
+RUN_TEST(clone_shrink_regrow_sees_parent)
+RUN_TEST(parent_shrink_regrow_seen_by_clone)
 RUN_TEST(protect_write_keeps_shared_pages)
 RUN_TEST(pager_only_ops)
 END_TEST_CASE(vmo_compat_tests)

@@ -986,9 +986,12 @@ zx_status_t VmObjectPaged::CloneCOW(uint64_t offset, uint64_t size, bool copy_na
     if (status != ZX_OK)
         return status;
 
-    // The clone may source pages from the parent across this window until the parent is shrunk
-    // out from under it (see OnParentResizeLocked). A pager-backed clone sees no more of |this|
-    // than |this| shows, as upstream has it; an anonymous one keeps its whole range, as before.
+    // The clone sources pages from the parent only within the window it was cloned with, so that
+    // growing the clone does not show more of |this| than the clone was given. Within it, an
+    // anonymous clone follows |this| wherever its size goes, as ZX_VMO_CLONE_COPY_ON_WRITE
+    // promises. A pager-backed clone has upstream's at-least-on-write guarantee instead: it sees
+    // no more of |this| than |this| shows now, and a shrink of |this| cuts the window for good
+    // (see OnParentResizeLocked).
     vmo->parent_limit_ = size;
     if (is_pager_backed()) {
         vmo->parent_limit_ = offset >= size_ ? 0 : fbl::min(size, size_ - offset);
@@ -1770,7 +1773,8 @@ zx_status_t VmObjectPaged::GetPageLocked(uint64_t offset, uint pf_flags,
             vmm_pf_flags_to_string(pf_flags, pf_string));
 
     // if we have a parent see if they have a page for us, but only within the
-    // window that has not been severed by a parent resize (parent_limit_).
+    // window the clone was made with, which a pager-backed parent's shrink may
+    // have severed (parent_limit_).
     if (parent_ && offset < parent_limit_) {
         uint64_t parent_offset;
         bool overflowed = add_overflow(parent_offset_, offset, &parent_offset);
@@ -2429,7 +2433,17 @@ bool VmObjectPaged::AnyPagesPinnedLocked(uint64_t offset, size_t len) {
 }
 
 void VmObjectPaged::OnParentResizeLocked(uint64_t parent_new_size) {
-    // Runs under the shared parent/child lock. Reduce how far this clone may
+    // Runs under the shared parent/child lock. An anonymous clone keeps its
+    // window and follows the parent through the shrink and any regrowth, as
+    // ZX_VMO_CLONE_COPY_ON_WRITE promises: what the parent holds after growing
+    // back is what it reads. Its mappings of the parent's freed pages went with
+    // the parent's RangeChangeUpdateLocked, which reaches every clone through
+    // RangeChangeUpdateFromParentLocked.
+    if (!is_pager_backed()) {
+        return;
+    }
+    // A pager-backed clone has upstream's at-least-on-write guarantee, and the
+    // pager supplies the regrown range anew: reduce how far this clone may
     // still see into the parent. This only ever shrinks parent_limit_, so a
     // later grow of the parent does not resurrect the severed window.
     const uint64_t visible =
@@ -2482,8 +2496,8 @@ zx_status_t VmObjectPaged::ResizeLocked(uint64_t s) {
         // unmap all of the pages in this range on all the mapping regions
         RangeChangeUpdateLocked(start, len);
 
-        // Permanently clip any clones' view of this parent to the new size, so a
-        // subsequent grow does not resurrect their window into the parent.
+        // Let each clone clip its view of this parent to the new size, if it does: a clone in a
+        // pager-backed hierarchy does, for good (see OnParentResizeLocked).
         for (auto& child : children_list_) {
             child.OnParentResizeLocked(s);
         }
@@ -3035,10 +3049,13 @@ void VmObjectPaged::RangeChangeUpdateFromParentLocked(const uint64_t offset, con
             offset, len, parent_offset_, size_);
 
     // our parent is notifying that a range of theirs changed, see where it intersects
-    // with our offset into the parent and pass it on
+    // with our window onto the parent and pass it on. The window, not size_: past it
+    // this clone never sees the parent, and parent_offset_ + parent_limit_ cannot
+    // wrap (CloneCOW checked it), where parent_offset_ + size_ can once the clone
+    // has grown.
     uint64_t offset_new;
     uint64_t len_new;
-    if (!GetIntersect(parent_offset_, size_, offset, len,
+    if (!GetIntersect(parent_offset_, fbl::min(size_, parent_limit_), offset, len,
                       &offset_new, &len_new))
         return;
 

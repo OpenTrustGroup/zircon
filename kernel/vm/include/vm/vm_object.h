@@ -322,9 +322,10 @@ public:
         return ZX_OK;
     }
 
-    // Called on each child when this parent is resized so a COW clone can clip
-    // its view of the parent. Runs under the shared parent/child lock. Default
-    // is a no-op for objects that are not COW clones.
+    // Called on each child when this parent shrinks, so a COW clone can clip its
+    // view of the parent; only a clone in a pager-backed hierarchy does. Runs
+    // under the shared parent/child lock. Default is a no-op for objects that are
+    // not COW clones.
     virtual void OnParentResizeLocked(uint64_t parent_new_size)
         TA_NO_THREAD_SAFETY_ANALYSIS {}
 

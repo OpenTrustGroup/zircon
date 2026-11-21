@@ -70,12 +70,25 @@ ways:
 - The DECOMMIT and COMMIT modes of **vmo_op_range**() on a clone will only affect pages
   allocated to the clone, never its parent.
 - If a page in a clone is decommitted (e.g. with **vmo_op_range**()), the parent's page will
-  become visible once again, still with copy-on-write semantics.
+  become visible once again, still with copy-on-write semantics, where the clone sees its
+  parent at all (see below).
 - If a page is committed to a clone using the **vmo_op_range**() COMMIT mode, a
   the new page will have the same contents as the parent's corresponding page
   (or zero-filled if no such page exists).
 - If the **vmo_op_range**() LOOKUP mode is used, the parent's pages will be visible
   where the clone has not modified them.
+- A clone sees its parent only within the range it was cloned with, *offset* to
+  *offset* + *size* in the parent. Within that range, until written, it shows the parent
+  as the parent is now, also after the parent shrinks and grows back. Growing the clone
+  past that range shows zeros there, not more of the parent.
+- A clone of a VMO created with **pager_create_vmo**() (or of a clone of one) has a weaker
+  guarantee, since the pager may change its parent's content anyway: a page the clone has
+  not written may, but need not, show later changes to the parent. It sees no more of the
+  parent than the parent's size when the clone was made, and once the parent shrinks to
+  *new_size*, the clone no longer sees the parent from *new_size* - *offset* on (none of
+  it, if *new_size* is at most *offset*), even after the parent grows back; it reads
+  zeros there. This is upstream Zircon's
+  *ZX_VMO_CHILD_SNAPSHOT_AT_LEAST_ON_WRITE* behaviour for pager-backed VMOs.
 
 ## RETURN VALUE
 
