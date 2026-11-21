@@ -52,14 +52,39 @@ zx_status_t BusTransactionInitiatorDispatcher::Pin(fbl::RefPtr<VmObject> vmo, ui
         return ZX_ERR_INVALID_ARGS;
     }
 
-    fbl::AutoLock guard(&lock_);
-
-    if (zero_handles_) {
-        return ZX_ERR_BAD_STATE;
+    // A BTI that has already lost its last handle pins nothing, and asks no pager for anything.
+    {
+        fbl::AutoLock guard(&lock_);
+        if (zero_handles_) {
+            return ZX_ERR_BAD_STATE;
+        }
     }
 
-    return PinnedMemoryTokenDispatcher::Create(fbl::WrapRefPtr(this), fbl::move(vmo),
-                                               offset, size, perms, pmt, pmt_rights);
+    // Pin before taking the lock, as upstream does. Committing a pager-backed VMO can wait on its
+    // pager, and the pager's own service path may pin through this BTI, as a block driver serving
+    // the pager's reads does; holding the lock across the wait would deadlock it.
+    if (vmo->is_paged()) {
+        zx_status_t status =
+            vmo->CommitRangePinned(offset, size, (perms & IOMMU_FLAG_PERM_WRITE) != 0);
+        if (status != ZX_OK) {
+            return status;
+        }
+    }
+
+    {
+        fbl::AutoLock guard(&lock_);
+        if (!zero_handles_) {
+            // The PMT takes over the pin, and undoes it if it cannot be created.
+            return PinnedMemoryTokenDispatcher::Create(fbl::WrapRefPtr(this), fbl::move(vmo),
+                                                       offset, size, perms, pmt, pmt_rights);
+        }
+    }
+
+    // The BTI lost its last handle while the pin waited.
+    if (vmo->is_paged()) {
+        vmo->Unpin(offset, size);
+    }
+    return ZX_ERR_BAD_STATE;
 }
 
 void BusTransactionInitiatorDispatcher::ReleaseQuarantine() {

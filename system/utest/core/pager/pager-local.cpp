@@ -12,6 +12,7 @@
 #include <zircon/syscalls/object.h>
 
 #include <fbl/array.h>
+#include <fbl/atomic.h>
 #include <fbl/auto_call.h>
 #include <fbl/type_support.h>
 #include <lib/zx/bti.h>
@@ -930,6 +931,79 @@ TEST(PagerWriteback, ResolveDirtyRequestAfterDetach) {
   ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
 }
 
+
+// Tests that a pin waiting on the pager leaves the BTI free for other pins. The pager's own
+// service path may pin through the same BTI, as a block driver serving the pager's reads does.
+TEST(PagerLocal, PinWaitLeavesBtiFree) {
+  // Please do not use get_root_resource() in new code. See fxbug.dev/31358.
+  if (!&get_root_resource) {
+    printf("Root resource not available, skipping\n");
+    return;
+  }
+
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmo(1, &vmo));
+  const uint64_t page_size = zx_system_get_page_size();
+
+  zx::handle iommu;
+  zx::bti bti;
+  zx_iommu_desc_dummy_t desc;
+  ASSERT_OK(zx_iommu_create(get_root_resource(), ZX_IOMMU_TYPE_DUMMY, &desc, sizeof(desc),
+                            iommu.reset_and_get_address()));
+  ASSERT_OK(zx_bti_create(iommu.get(), 0, 0xdeadbeef, bti.reset_and_get_address()));
+
+  // The pins are undone once the threads have been joined, however the test ends.
+  zx::pmt pmt;
+  zx::pmt buffer_pmt;
+  auto unpin = fbl::MakeAutoCall([&pmt, &buffer_pmt]() {
+    if (pmt) {
+      pmt.unpin();
+    }
+    if (buffer_pmt) {
+      buffer_pmt.unpin();
+    }
+  });
+
+  // The first pin waits for the pager to supply the page.
+  TestThread t([&bti, &pmt, vmo, page_size]() -> bool {
+    zx_paddr_t addr;
+    return bti.pin(ZX_BTI_PERM_READ, vmo->vmo(), 0, page_size, &addr, 1, &pmt) == ZX_OK;
+  });
+
+  // Meanwhile the pager pins a buffer of its own through the same BTI.
+  zx::vmo buffer;
+  ASSERT_OK(zx::vmo::create(page_size, 0, &buffer));
+  fbl::atomic<bool> buffer_pinned(false);
+  TestThread t2([&bti, &buffer, &buffer_pmt, &buffer_pinned, page_size]() -> bool {
+    zx_paddr_t addr;
+    bool ok = bti.pin(ZX_BTI_PERM_READ, buffer, 0, page_size, &addr, 1, &buffer_pmt) == ZX_OK;
+    buffer_pinned.store(true);
+    return ok;
+  });
+
+  // However the test ends, the first pin's request fails before the threads are joined, so that
+  // neither pin is left waiting.
+  auto fail = fbl::MakeAutoCall([&pager, vmo]() { pager.FailPages(vmo, 0, 1); });
+
+  ASSERT_TRUE(t.Start());
+  ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
+  ASSERT_TRUE(t2.Start());
+  const zx_time_t deadline = zx_deadline_after(ZX_SEC(10));
+  while (!buffer_pinned.load() && zx_clock_get(ZX_CLOCK_MONOTONIC) < deadline) {
+    zx_nanosleep(zx_deadline_after(ZX_MSEC(1)));
+  }
+  const bool pinned_while_waiting = buffer_pinned.load();
+
+  // Supply the page either way, so that both pins finish.
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+  ASSERT_TRUE(t.Wait());
+  ASSERT_TRUE(t2.Wait());
+  fail.cancel();
+  EXPECT_TRUE(pinned_while_waiting);
+}
 
 // The tests below are upstream's tests of pinning a pager-backed VMO through a BTI, from
 // 4d21a3a590a9 and 08fb29481421, which came after F7: a pin for write dirties the pages, and a

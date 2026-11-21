@@ -28,19 +28,9 @@ zx_status_t PinnedMemoryTokenDispatcher::Create(fbl::RefPtr<BusTransactionInitia
     LTRACE_ENTRY;
     DEBUG_ASSERT(IS_PAGE_ALIGNED(offset) && IS_PAGE_ALIGNED(size));
 
-    if (vmo->is_paged()) {
-        // Commit the VMO range, in case it's not already committed, and pin the memory to
-        // make sure it doesn't change from underneath us for the lifetime of the created PMT.
-        zx_status_t status =
-            vmo->CommitRangePinned(offset, size, (perms & IOMMU_FLAG_PERM_WRITE) != 0);
-        if (status != ZX_OK) {
-            LTRACEF("vmo->CommitRangePinned failed: %d\n", status);
-            return status;
-        }
-    }
-
-    // Set up a cleanup function to undo the pin if we need to fail this
-    // operation.
+    // The caller has already committed and pinned the range of a paged VMO, so that it does not
+    // change from underneath us for the lifetime of the created PMT. Set up a cleanup function to
+    // undo the pin if we need to fail this operation.
     auto unpin_vmo = fbl::MakeAutoCall([vmo, offset, size]() {
         if (vmo->is_paged()) {
             vmo->Unpin(offset, size);

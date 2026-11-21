@@ -64,9 +64,11 @@ public:
     uint64_t size() const { return size_; }
 protected:
     friend BusTransactionInitiatorDispatcher;
-    // Pin memory in |vmo|'s range [offset, offset+size) on behalf of |bti|,
+    // Take over the pin of |vmo|'s range [offset, offset+size) on behalf of |bti|,
     // with permissions specified by |perms|.  |perms| should be flags suitable
-    // for the Iommu::Map() interface.  Must be created under the BTI
+    // for the Iommu::Map() interface.  If |vmo| is paged, the caller must have
+    // pinned the range with CommitRangePinned; the PMT unpins it when it goes
+    // away, and Create unpins it if it fails.  Must be created under the BTI
     // dispatcher's lock.
     static zx_status_t Create(fbl::RefPtr<BusTransactionInitiatorDispatcher> bti,
                               fbl::RefPtr<VmObject> vmo, size_t offset,
