@@ -158,6 +158,13 @@ public:
 
     DISALLOW_COPY_ASSIGN_AND_MOVE(VmPageList);
 
+    // The largest range a page list holds, as upstream's VmPageList::MAX_SIZE: one node short of
+    // the full 64-bit range, so that the end of every node, one past its last page, still fits in
+    // a uint64_t. The walks compute a node's end that way, and for a node at the very top of the
+    // offset space it would wrap to 0.
+    static constexpr uint64_t MAX_SIZE =
+        ROUNDDOWN(UINT64_MAX, VmPageListNode::kPageFanOut * PAGE_SIZE);
+
     // walk the page tree, calling the passed in function on every tree node
     template <typename T>
     zx_status_t ForEveryPage(T per_page_func) {

@@ -6,7 +6,8 @@
 
 // Behaviour a kernel built without WITH_USER_PAGER must keep from before the pager port, and the
 // upstream behaviour the port deliberately took instead (only where the earlier behaviour was
-// unsafe, as with zx_vmar_protect and a clone grown past its window below). The cases run in either
+// unsafe, as with zx_vmar_protect, a clone grown past its window and the largest VMO size below).
+// The cases run in either
 // configuration; where the two differ, they tell them apart by whether zx_pager_create works.
 
 #include <stdbool.h>
@@ -20,6 +21,11 @@
 #include <unittest/unittest.h>
 
 #define PAGE 4096u
+
+// Pages in a page list node.
+#define NODE_PAGES 16u
+// The largest VMO the kernel makes: one page list node short of 2^64.
+static const uint64_t kMaxVmoSize = 0 - (uint64_t)(NODE_PAGES * PAGE);
 
 static bool kernel_has_pager(void) {
     zx_handle_t pager;
@@ -113,31 +119,34 @@ static bool clone_at_top_grown_reads_zero(void) {
 // parent's shrink takes the mapping of the freed page with it, although the grown clone's end lies
 // past the top of the offset space, and what the parent writes after growing back shows through.
 // Past the window the clone reads zeroes throughout; the parent's bottom pages, where a wrapped
-// offset would land, hold sentinels.
+// offset would land, hold sentinels. The parent is the largest VMO there is, and the clone's
+// window is its last page, so the clone's pages NODE_PAGES + 1 and NODE_PAGES + 2 sit at offsets
+// 2^64 and 2^64 + PAGE.
 static bool clone_at_top_mapping_follows_parent_shrink(void) {
     BEGIN_TEST;
 
-    const uint64_t size = 0 - (uint64_t)PAGE;
+    const uint64_t size = kMaxVmoSize;
+    const uint64_t past_top = NODE_PAGES + 1;
+    const uint64_t clone_pages = past_top + 2;
     zx_handle_t a, b;
     ASSERT_EQ(zx_vmo_create(size, 0, &a), ZX_OK, "");
     uint8_t v = 's';
     ASSERT_EQ(zx_vmo_write(a, &v, 0, 1), ZX_OK, "");
     ASSERT_EQ(zx_vmo_write(a, &v, PAGE, 1), ZX_OK, "");
     ASSERT_EQ(zx_vmo_clone(a, ZX_VMO_CLONE_COPY_ON_WRITE, size - PAGE, PAGE, &b), ZX_OK, "");
-    ASSERT_EQ(zx_vmo_set_size(b, 3 * PAGE), ZX_OK, "");
+    ASSERT_EQ(zx_vmo_set_size(b, clone_pages * PAGE), ZX_OK, "");
     uintptr_t addr;
-    ASSERT_EQ(zx_vmar_map(zx_vmar_root_self(), 0, b, 0, 3 * PAGE, ZX_VM_FLAG_PERM_READ, &addr),
+    ASSERT_EQ(zx_vmar_map(zx_vmar_root_self(), 0, b, 0, clone_pages * PAGE, ZX_VM_FLAG_PERM_READ,
+                          &addr),
               ZX_OK, "");
     volatile uint8_t* p = (volatile uint8_t*)addr;
 
-    // From here on nothing returns early: a page left at the top of |a| would not be freed when
-    // |a| is destroyed (a VMO's teardown walks each page list node up to the node's end, which
-    // wraps for the node at the top of the offset space), so the test frees it itself below.
     v = 'q';
     EXPECT_EQ(zx_vmo_write(a, &v, size - PAGE, 1), ZX_OK, "");
     EXPECT_EQ(p[0], 'q', "");
     EXPECT_EQ(p[PAGE], 0, "past the window");
-    EXPECT_EQ(p[2 * PAGE], 0, "past the window");
+    EXPECT_EQ(p[past_top * PAGE], 0, "past the top of the offset space");
+    EXPECT_EQ(p[(past_top + 1) * PAGE], 0, "past the top of the offset space");
 
     EXPECT_EQ(zx_vmo_set_size(a, size - PAGE), ZX_OK, "");
     EXPECT_EQ(p[0], 0, "the clone still maps the parent's freed page");
@@ -148,11 +157,58 @@ static bool clone_at_top_mapping_follows_parent_shrink(void) {
     EXPECT_EQ(read_byte(b, 0), 'r', "");
     EXPECT_EQ(p[0], 'r', "the clone's mapping does not follow the parent's write");
     EXPECT_EQ(p[PAGE], 0, "past the window after the parent grew back");
-    EXPECT_EQ(p[2 * PAGE], 0, "past the window after the parent grew back");
+    EXPECT_EQ(p[past_top * PAGE], 0, "past the top of the offset space after the parent grew back");
+    EXPECT_EQ(p[(past_top + 1) * PAGE], 0,
+              "past the top of the offset space after the parent grew back");
 
-    EXPECT_EQ(zx_vmo_set_size(a, size - PAGE), ZX_OK, "");
-    zx_vmar_unmap(zx_vmar_root_self(), addr, 3 * PAGE);
+    zx_vmar_unmap(zx_vmar_root_self(), addr, clone_pages * PAGE);
     zx_handle_close(b);
+    zx_handle_close(a);
+    END_TEST;
+}
+
+// A VMO stops one page list node short of 2^64, as upstream's do: the page list of a larger one
+// could have a node at the very top of the offset space, whose end wraps to 0, and the VMO's
+// teardown skipped that node and left its pages behind, which a debug kernel caught as an
+// assertion in the node's destructor. Sizes above the limit are refused; the largest VMO works
+// up to its last page.
+static bool vmo_size_stops_short_of_top(void) {
+    BEGIN_TEST;
+
+    // A handle a broken kernel hands out anyway is closed at once, before it commits anything.
+    zx_handle_t a, b;
+    zx_status_t status = zx_vmo_create(0 - (uint64_t)PAGE, 0, &a);
+    EXPECT_EQ(status, ZX_ERR_OUT_OF_RANGE, "");
+    if (status == ZX_OK) {
+        zx_handle_close(a);
+    }
+    status = zx_vmo_create(kMaxVmoSize + PAGE, 0, &a);
+    EXPECT_EQ(status, ZX_ERR_OUT_OF_RANGE, "");
+    if (status == ZX_OK) {
+        zx_handle_close(a);
+    }
+    ASSERT_EQ(zx_vmo_create(kMaxVmoSize, 0, &a), ZX_OK, "");
+    EXPECT_EQ(zx_vmo_set_size(a, kMaxVmoSize + PAGE), ZX_ERR_OUT_OF_RANGE, "");
+    status = zx_vmo_clone(a, ZX_VMO_CLONE_COPY_ON_WRITE, 0, kMaxVmoSize + PAGE, &b);
+    EXPECT_EQ(status, ZX_ERR_OUT_OF_RANGE, "");
+    if (status == ZX_OK) {
+        zx_handle_close(b);
+    }
+    if (kernel_has_pager()) {
+        zx_handle_t pager, port, pvmo;
+        ASSERT_EQ(zx_pager_create(0, &pager), ZX_OK, "");
+        ASSERT_EQ(zx_port_create(0, &port), ZX_OK, "");
+        status = zx_pager_create_vmo(pager, 0, port, 0, kMaxVmoSize + PAGE, &pvmo);
+        EXPECT_EQ(status, ZX_ERR_OUT_OF_RANGE, "a pager-backed VMO has the same limit");
+        if (status == ZX_OK) {
+            zx_handle_close(pvmo);
+        }
+        zx_handle_close(port);
+        zx_handle_close(pager);
+    }
+    uint8_t v = 't';
+    EXPECT_EQ(zx_vmo_write(a, &v, kMaxVmoSize - PAGE, 1), ZX_OK, "");
+    EXPECT_EQ(read_byte(a, kMaxVmoSize - PAGE), 't', "");
     zx_handle_close(a);
     END_TEST;
 }
@@ -310,6 +366,7 @@ RUN_TEST(clone_of_clone_sees_middle_writes)
 RUN_TEST(clone_grown_past_range_reads_zero)
 RUN_TEST(clone_at_top_grown_reads_zero)
 RUN_TEST(clone_at_top_mapping_follows_parent_shrink)
+RUN_TEST(vmo_size_stops_short_of_top)
 RUN_TEST(clone_shrink_regrow_sees_parent)
 RUN_TEST(parent_shrink_regrow_seen_by_clone)
 RUN_TEST(protect_write_keeps_shared_pages)

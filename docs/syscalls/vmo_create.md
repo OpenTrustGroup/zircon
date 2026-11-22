@@ -64,6 +64,8 @@ any value other than 0.
 
 **ZX_ERR_NO_MEMORY**  Failure due to lack of memory.
 
+**ZX_ERR_OUT_OF_RANGE**  Requested size is too large.
+
 ## SEE ALSO
 
 [vmo_read](vmo_read.md),

@@ -144,8 +144,8 @@ public:
     // fork queue; ScanForZeroPages is the whole-VMO form.
     bool DedupZeroPage(vm_page_t* page, uint64_t offset);
 
-    // maximum size of a VMO is one page less than the full 64bit range
-    static const uint64_t MAX_SIZE = ROUNDDOWN(UINT64_MAX, PAGE_SIZE);
+    // maximum size of a VMO: what its page list can hold, as upstream has it
+    static const uint64_t MAX_SIZE = VmPageList::MAX_SIZE;
 
 private:
     // private constructor (use Create())
