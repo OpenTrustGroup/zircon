@@ -35,7 +35,8 @@ zx_status_t pmm_add_arena(const pmm_arena_info_t* arena);
 
 // Allocate count pages of physical memory, adding to the tail of the passed list.
 // The list must be initialized.
-// Returns the number of pages allocated.
+// Returns count, or 0, allocating nothing, if fewer pages are free; that is not
+// reported as an allocation failure.
 size_t pmm_alloc_pages(size_t count, uint alloc_flags, list_node* list);
 
 // Allocate a single page of physical memory.
@@ -60,6 +61,24 @@ size_t pmm_free_page(vm_page_t* page);
 
 // Return count of unallocated physical pages in system.
 uint64_t pmm_count_free_pages();
+
+#ifdef __cplusplus
+class Event;
+
+// Sets |event| to be signaled once the number of free pages goes below
+// |free_lower_bound| or above |free_upper_bound|, or on the first allocation
+// that fails for want of free pages, whichever comes first. The event is
+// signaled once and then forgotten; one event is set at a time, and setting
+// another replaces it. Returns false, setting nothing, if the number of free
+// pages is outside the bounds already: the caller should recalculate the bounds
+// and try again. As upstream's pmm_set_free_memory_signal, without its delayed
+// allocations.
+bool pmm_set_free_memory_signal(uint64_t free_lower_bound, uint64_t free_upper_bound,
+                                Event* event);
+
+// True once an allocation has failed for want of free pages.
+bool pmm_has_alloc_failed_no_mem();
+#endif
 
 // Return amount of physical memory in system, in bytes.
 uint64_t pmm_count_total_bytes();

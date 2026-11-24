@@ -112,6 +112,12 @@ public:
         event_signal_etc(&event_, true, status);
     }
 
+    // As Signal, but leaves the woken thread to run at the next reschedule,
+    // for a caller that holds a lock the woken thread may want.
+    void SignalNoResched(zx_status_t status = ZX_OK) {
+        event_signal_etc(&event_, false, status);
+    }
+
     zx_status_t Unsignal() {
         return event_unsignal(&event_);
     }

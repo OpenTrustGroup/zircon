@@ -102,6 +102,15 @@ uint64_t pmm_count_free_pages() {
     return pmm_node.CountFreePages();
 }
 
+bool pmm_set_free_memory_signal(uint64_t free_lower_bound, uint64_t free_upper_bound,
+                                Event* event) {
+    return pmm_node.SetFreeMemorySignal(free_lower_bound, free_upper_bound, event);
+}
+
+bool pmm_has_alloc_failed_no_mem() {
+    return pmm_node.has_alloc_failed_no_mem();
+}
+
 uint64_t pmm_count_total_bytes() {
     return pmm_node.CountTotalBytes();
 }

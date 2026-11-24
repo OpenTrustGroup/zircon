@@ -97,12 +97,14 @@ vm_page_t* PmmNode::AllocPage(uint alloc_flags, paddr_t* pa) {
     AutoLock al(&lock_);
 
     vm_page* page = list_remove_head_type(&free_list_, vm_page, queue_node);
-    if (!page)
+    if (!page) {
+        ReportAllocFailureLocked();
         return nullptr;
+    }
 
     DEBUG_ASSERT(free_count_ > 0);
 
-    free_count_--;
+    DecrementFreeCountLocked(1);
 
     DEBUG_ASSERT(page->is_free());
 
@@ -132,6 +134,20 @@ size_t PmmNode::AllocPages(size_t count, uint alloc_flags, list_node* list) {
 
     AutoLock al(&lock_);
 
+    // A request larger than what is free fails without taking any page:
+    // taking what there is would leave nothing free for anyone else until the
+    // caller gives the pages back. Unlike upstream, it is not reported to the
+    // OOM thread. It does not mean the free pages have run out, only that this
+    // request is large, such as a VMO commit, and reporting it would have a
+    // job killed with memory plentiful. Upstream's VMO commits pass
+    // PMM_ALLOC_FLAG_CAN_WAIT, which gets ZX_ERR_SHOULD_WAIT here, unreported,
+    // and then allocate a page at a time; this tree has no delayed
+    // allocations (OT-356), and its commit fails instead. A page that cannot
+    // be had at all is reported, by AllocPage.
+    if (count > free_count_) {
+        return 0;
+    }
+
     size_t allocated = 0;
     while (allocated < count) {
         vm_page* page = list_remove_head_type(&free_list_, vm_page, queue_node);
@@ -142,7 +158,7 @@ size_t PmmNode::AllocPages(size_t count, uint alloc_flags, list_node* list) {
 
         DEBUG_ASSERT(free_count_ > 0);
 
-        free_count_--;
+        DecrementFreeCountLocked(1);
 
         DEBUG_ASSERT(page->is_free());
 #if PMM_ENABLE_FREE_FILL
@@ -188,7 +204,7 @@ size_t PmmNode::AllocRange(paddr_t address, size_t count, list_node* list) {
 
             allocated++;
             address += PAGE_SIZE;
-            free_count_--;
+            DecrementFreeCountLocked(1);
         }
 
         if (allocated == count)
@@ -229,7 +245,7 @@ size_t PmmNode::AllocContiguous(const size_t count, uint alloc_flags, uint8_t al
 
             DEBUG_ASSERT(free_count_ > 0);
 
-            free_count_--;
+            DecrementFreeCountLocked(1);
 
 #if PMM_ENABLE_FREE_FILL
             CheckFreeFill(p);
@@ -275,7 +291,7 @@ size_t PmmNode::Free(list_node* list) {
         // add it to the free queue
         list_add_head(&free_list_, &page->queue_node);
 
-        free_count_++;
+        IncrementFreeCountLocked(1);
         count++;
     }
 
@@ -306,7 +322,39 @@ void PmmNode::Free(vm_page* page) {
     // add it to the free queue
     list_add_head(&free_list_, &page->queue_node);
 
-    free_count_++;
+    IncrementFreeCountLocked(1);
+}
+
+bool PmmNode::SetFreeMemorySignal(uint64_t free_lower_bound, uint64_t free_upper_bound,
+                                  Event* event) {
+    AutoLock al(&lock_);
+    if (free_count_ < free_lower_bound || free_count_ > free_upper_bound) {
+        return false;
+    }
+    mem_signal_lower_bound_ = free_lower_bound;
+    mem_signal_upper_bound_ = free_upper_bound;
+    mem_signal_ = event;
+    return true;
+}
+
+void PmmNode::SignalFreeMemoryChangeLocked() {
+    DEBUG_ASSERT(mem_signal_);
+    // The waiter runs at the next reschedule rather than now: this holds the
+    // lock_ every allocation and free takes, which the waiter may want.
+    mem_signal_->SignalNoResched();
+    mem_signal_ = nullptr;
+}
+
+void PmmNode::ReportAllocFailureLocked() {
+    // Latches, so that the signal goes out once rather than on every failure.
+    const bool first_time = !alloc_failed_no_mem_.exchange(true, fbl::memory_order_relaxed);
+    if (first_time && mem_signal_) {
+        SignalFreeMemoryChangeLocked();
+    }
+}
+
+bool PmmNode::has_alloc_failed_no_mem() const {
+    return alloc_failed_no_mem_.load(fbl::memory_order_relaxed);
 }
 
 // okay if accessed outside of a lock

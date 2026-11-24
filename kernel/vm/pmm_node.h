@@ -5,9 +5,11 @@
 // https://opensource.org/licenses/MIT
 #pragma once
 
+#include <fbl/atomic.h>
 #include <fbl/canary.h>
 #include <fbl/intrusive_double_list.h>
 
+#include <kernel/event.h>
 #include <kernel/mutex.h>
 #include <vm/pmm.h>
 
@@ -54,6 +56,11 @@ public:
     // add new pages to the free queue. used when boostrapping a PmmArena
     void AddFreePages(list_node *list);
 
+    // See pmm_set_free_memory_signal.
+    bool SetFreeMemorySignal(uint64_t free_lower_bound, uint64_t free_upper_bound,
+                             Event* event);
+    bool has_alloc_failed_no_mem() const;
+
 private:
     fbl::Canary<fbl::magic("PNOD")> canary_;
 
@@ -61,6 +68,33 @@ private:
 
     uint64_t arena_cumulative_size_ TA_GUARDED(lock_) = 0;
     uint64_t free_count_ TA_GUARDED(lock_) = 0;
+
+    // The event set by SetFreeMemorySignal, if any, and its bounds.
+    Event* mem_signal_ TA_GUARDED(lock_) = nullptr;
+    uint64_t mem_signal_lower_bound_ TA_GUARDED(lock_) = 0;
+    uint64_t mem_signal_upper_bound_ TA_GUARDED(lock_) = 0;
+
+    // Latches on the first allocation that fails for want of free pages.
+    // Upstream keeps one for the whole pmm; this is per node, so that a unit
+    // test's own node cannot set the system's.
+    fbl::atomic<bool> alloc_failed_no_mem_{false};
+
+    void SignalFreeMemoryChangeLocked() TA_REQ(lock_);
+    void ReportAllocFailureLocked() TA_REQ(lock_);
+
+    void IncrementFreeCountLocked(uint64_t amount) TA_REQ(lock_) {
+        free_count_ += amount;
+        if (unlikely(mem_signal_ && free_count_ > mem_signal_upper_bound_)) {
+            SignalFreeMemoryChangeLocked();
+        }
+    }
+    void DecrementFreeCountLocked(uint64_t amount) TA_REQ(lock_) {
+        DEBUG_ASSERT(free_count_ >= amount);
+        free_count_ -= amount;
+        if (unlikely(mem_signal_ && free_count_ < mem_signal_lower_bound_)) {
+            SignalFreeMemoryChangeLocked();
+        }
+    }
 
     fbl::DoublyLinkedList<PmmArena*> arena_list_ TA_GUARDED(lock_);
 

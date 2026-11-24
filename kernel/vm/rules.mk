@@ -33,6 +33,7 @@ MODULE_SRCS += \
     $(LOCAL_DIR)/vm_object_physical.cpp \
     $(LOCAL_DIR)/vm_page_list.cpp \
     $(LOCAL_DIR)/vm_unittest.cpp \
+    $(LOCAL_DIR)/unittests/pmm_unittest.cpp \
     $(LOCAL_DIR)/vmm.cpp \
     $(LOCAL_DIR)/page_source.cpp \
 
