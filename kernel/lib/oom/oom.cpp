@@ -6,6 +6,8 @@
 
 #include <lib/oom.h>
 
+#include "oom_priv.h"
+
 #include <kernel/thread.h>
 #include <vm/pmm.h>
 #if WITH_USER_PAGER
@@ -112,24 +114,81 @@ static size_t oom_evict(size_t, size_t) {
 }
 #endif
 
+void oom_step(OomState* state, size_t free_bytes, size_t redline_bytes,
+              bool simulated, const OomOps& ops) {
+    if (free_bytes >= redline_bytes && !simulated) {
+        if (++state->loops_above_redline >= kRecoveredLoops) {
+            state->eviction_only_loops = 0;
+        }
+        return;
+    }
+    const size_t shortfall_bytes =
+        simulated ? 512 * 1024 : redline_bytes - free_bytes;
+
+    // Reclaim pager-backed memory before killing anything: a page that
+    // is still clean in its pager can be evicted and faulted back in,
+    // which is far cheaper than losing a job. The kill callback runs
+    // only when eviction leaves part of the shortfall unsatisfied, and
+    // is passed that part, though the kernel's callback kills a whole
+    // job whatever the size.
+    //
+    // Eviction is given up on once it has answered the shortfall
+    // |kMaxEvictionOnlyLoops| times without the free level staying off
+    // the redline for |kRecoveredLoops| loops in between, so that
+    // refaulting cannot keep the kill away indefinitely. Once the
+    // killer takes over it keeps running every low loop until the free
+    // level has recovered.
+    //
+    // A simulated condition skips eviction altogether. Its shortfall is
+    // a fixed 512KB that says nothing about the real free level, and
+    // eviction would answer it on almost any system, leaving no way to
+    // exercise the killer from the console. Use "scanner reclaim" and
+    // "scanner reclaim_all" to drive eviction instead.
+    size_t evicted_bytes = 0;
+    if (!simulated && state->eviction_only_loops < kMaxEvictionOnlyLoops) {
+        evicted_bytes = ops.evict(ops.ctx, shortfall_bytes, redline_bytes);
+        if (evicted_bytes > 0) {
+            char evicted_buf[MAX_FORMAT_SIZE_LEN];
+            format_size(evicted_buf, sizeof(evicted_buf), evicted_bytes);
+            printf("OOM: evicted %s of pager-backed memory\n",
+                   evicted_buf);
+        }
+    }
+    if (evicted_bytes >= shortfall_bytes) {
+        state->eviction_only_loops++;
+    } else {
+        ops.kill(ops.ctx, shortfall_bytes - evicted_bytes);
+    }
+    state->loops_above_redline = 0;
+}
+
+// The thread's OomOps: |ctx| is the kill callback given to oom_init.
+static size_t oom_evict_op(void*, size_t shortfall_bytes,
+                           size_t redline_bytes) {
+    return oom_evict(shortfall_bytes, redline_bytes);
+}
+
+static void oom_kill_op(void* ctx, size_t shortfall_bytes) {
+    reinterpret_cast<oom_lowmem_callback_t*>(ctx)(shortfall_bytes);
+}
+
 static int oom_loop(void* arg) {
     const size_t total_bytes = pmm_count_total_bytes();
     char total_buf[MAX_FORMAT_SIZE_LEN];
     format_size_fixed(total_buf, sizeof(total_buf), total_bytes, 'M');
 
     size_t last_free_bytes = total_bytes;
-    int eviction_only_loops = 0;
-    int loops_above_redline = 0;
+    OomState state;
     while (true) {
         const size_t free_bytes = pmm_count_free_pages() * PAGE_SIZE;
 
         bool lowmem = false;
         bool simulated = false;
         bool printing = false;
-        size_t shortfall_bytes = 0;
         size_t redline_bytes = 0;
         oom_lowmem_callback_t* lowmem_callback = nullptr;
         uint64_t sleep_duration_ns = 0;
+        OomOps ops = {};
         {
             AutoLock lock(&oom_mutex);
             if (!oom_running) {
@@ -139,12 +198,6 @@ static int oom_loop(void* arg) {
                 printf("OOM: simulating low-memory situation\n");
             }
             lowmem = free_bytes < oom_redline_bytes || oom_simulate_lowmem;
-            if (lowmem) {
-                shortfall_bytes =
-                    oom_simulate_lowmem
-                        ? 512 * 1024
-                        : oom_redline_bytes - free_bytes;
-            }
             simulated = oom_simulate_lowmem;
             redline_bytes = oom_redline_bytes;
             oom_simulate_lowmem = false;
@@ -155,6 +208,9 @@ static int oom_loop(void* arg) {
             DEBUG_ASSERT(lowmem_callback != nullptr);
             sleep_duration_ns = oom_sleep_duration_ns;
         }
+        ops.evict = oom_evict_op;
+        ops.kill = oom_kill_op;
+        ops.ctx = reinterpret_cast<void*>(lowmem_callback);
 
         if (printing) {
             char free_buf[MAX_FORMAT_SIZE_LEN];
@@ -177,45 +233,7 @@ static int oom_loop(void* arg) {
         }
         last_free_bytes = free_bytes;
 
-        if (lowmem) {
-            // Reclaim pager-backed memory before killing anything: a page that
-            // is still clean in its pager can be evicted and faulted back in,
-            // which is far cheaper than losing a job. The kill callback runs
-            // only when eviction leaves part of the shortfall unsatisfied, and
-            // is passed that part, though the kernel's callback kills a whole
-            // job whatever the size.
-            //
-            // Eviction is given up on once it has answered the shortfall
-            // |kMaxEvictionOnlyLoops| times without the free level staying off
-            // the redline for |kRecoveredLoops| loops in between, so that
-            // refaulting cannot keep the kill away indefinitely. Once the
-            // killer takes over it keeps running every low loop until the free
-            // level has recovered.
-            //
-            // A simulated condition skips eviction altogether. Its shortfall is
-            // a fixed 512KB that says nothing about the real free level, and
-            // eviction would answer it on almost any system, leaving no way to
-            // exercise the killer from the console. Use "scanner reclaim" and
-            // "scanner reclaim_all" to drive eviction instead.
-            size_t evicted_bytes = 0;
-            if (!simulated && eviction_only_loops < kMaxEvictionOnlyLoops) {
-                evicted_bytes = oom_evict(shortfall_bytes, redline_bytes);
-                if (evicted_bytes > 0) {
-                    char evicted_buf[MAX_FORMAT_SIZE_LEN];
-                    format_size(evicted_buf, sizeof(evicted_buf), evicted_bytes);
-                    printf("OOM: evicted %s of pager-backed memory\n",
-                           evicted_buf);
-                }
-            }
-            if (evicted_bytes >= shortfall_bytes) {
-                eviction_only_loops++;
-            } else {
-                lowmem_callback(shortfall_bytes - evicted_bytes);
-            }
-            loops_above_redline = 0;
-        } else if (++loops_above_redline >= kRecoveredLoops) {
-            eviction_only_loops = 0;
-        }
+        oom_step(&state, free_bytes, redline_bytes, simulated, ops);
 
         thread_sleep_relative(sleep_duration_ns);
     }
