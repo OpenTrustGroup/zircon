@@ -13,6 +13,7 @@ namespace {
 
 constexpr size_t kMB = 1024 * 1024;
 constexpr size_t kRedline = 50 * kMB;
+constexpr size_t kDebounce = 1 * kMB;
 
 // A system the tests drive by hand: the free level a re-read finds, what an
 // eviction frees, and what the free level becomes while the eviction runs,
@@ -25,6 +26,12 @@ struct FakeSystem {
     int evicts = 0;
     int kills = 0;
     size_t last_kill_bytes = 0;
+    // Set once the thread would wait after a kill. The tests stand for the
+    // thread: they run no further check while it waits, as the thread does
+    // not until free memory comes back.
+    bool waiting = false;
+    size_t wait_lower_bytes = 0;
+    size_t wait_upper_bytes = 0;
 
     OomOps ops() {
         OomOps ops = {};
@@ -45,13 +52,19 @@ struct FakeSystem {
             sys->kills++;
             sys->last_kill_bytes = shortfall_bytes;
         };
+        ops.wait_after_kill = [](void* ctx, size_t lower_bytes, size_t upper_bytes) {
+            auto* sys = static_cast<FakeSystem*>(ctx);
+            sys->waiting = true;
+            sys->wait_lower_bytes = lower_bytes;
+            sys->wait_upper_bytes = upper_bytes;
+        };
         ops.ctx = this;
         return ops;
     }
 
     // Runs one check against the current free level.
     void step(OomState* state, bool simulated = false) {
-        oom_step(state, free_bytes, kRedline, simulated, ops());
+        oom_step(state, free_bytes, kRedline, kDebounce, simulated, ops());
     }
 };
 
@@ -152,6 +165,27 @@ bool eviction_is_tried_again_after_recovery() {
     END_TEST;
 }
 
+// A kill is followed by a wait for free memory to come back, so that the next
+// check, still low while the killed job's processes die, does not kill another
+// job. The thread waits for free memory to go kDebounce above the redline.
+bool kill_waits_for_free_memory() {
+    BEGIN_TEST;
+    FakeSystem sys;
+    OomState state;
+    state.eviction_only_loops = kMaxEvictionOnlyLoops;  // Kill without evicting.
+    // The killed job has not freed its memory yet.
+    sys.free_bytes = kRedline - 4 * kMB;
+    for (int checks = 0; checks < 3 && !sys.waiting; checks++) {
+        sys.step(&state);
+    }
+    EXPECT_EQ(1, sys.kills, "another job was killed before the first one's memory came back");
+    EXPECT_TRUE(sys.waiting, "");
+    EXPECT_EQ(kRedline + kDebounce, sys.wait_upper_bytes, "");
+    // A further fall ends the wait too, for the next check to kill again.
+    EXPECT_EQ(kRedline - 4 * kMB - kDebounce, sys.wait_lower_bytes, "");
+    END_TEST;
+}
+
 // A low check ends a run of checks off the redline, so eviction that was given
 // up on is tried again only after kRecoveredLoops checks off it in a row.
 bool low_check_ends_recovery() {
@@ -240,6 +274,7 @@ UNITTEST("eviction_is_given_up_on", eviction_is_given_up_on)
 UNITTEST("simulated_condition_kills_without_evicting", simulated_condition_kills_without_evicting)
 UNITTEST("eviction_is_tried_again_after_recovery", eviction_is_tried_again_after_recovery)
 UNITTEST("low_check_ends_recovery", low_check_ends_recovery)
+UNITTEST("kill_waits_for_free_memory", kill_waits_for_free_memory)
 #if WITH_USER_PAGER
 UNITTEST("eviction_in_flight_answers_shortfall", eviction_in_flight_answers_shortfall)
 UNITTEST("eviction_with_one_in_flight_answers_shortfall",

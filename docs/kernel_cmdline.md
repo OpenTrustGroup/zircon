@@ -179,6 +179,15 @@ This option tells the kernel to limit system memory to the MB value specified
 by 'num'. Using this effectively allows a user to simulate the system having
 less physical memory than physically present.
 
+## kernel.oom.debounce-mb=\<num>
+
+This option (1 MB by default) specifies how far free memory must go above
+`kernel.oom.redline-mb` before the out-of-memory (OOM) thread checks again
+after killing a job. Killing is asynchronous, so the thread waits for the
+killed job's memory to come back rather than killing another job meanwhile; it
+checks again sooner if free memory falls this far below where it was at the
+kill. As upstream's `kernel.oom.debounce-mb`.
+
 ## kernel.oom.enable=\<bool>
 
 This option (true by default) turns on the out-of-memory (OOM) kernel thread,

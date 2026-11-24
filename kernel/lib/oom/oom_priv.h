@@ -35,6 +35,11 @@ struct OomOps {
     size_t (*free_bytes)(void* ctx);
     // Called with what is still missing when the check decides to kill.
     void (*kill)(void* ctx, size_t shortfall_bytes);
+    // Called after a kill. Killing is asynchronous: the job's memory comes
+    // back only once its processes have died. So the thread does not check
+    // again until free memory has gone above |upper_bytes|, rather than
+    // killing another job meanwhile, or has fallen below |lower_bytes|.
+    void (*wait_after_kill)(void* ctx, size_t lower_bytes, size_t upper_bytes);
     void* ctx;
 };
 
@@ -51,6 +56,8 @@ struct OomState {
 
 // Runs one check of the OOM thread: |free_bytes| is the free level the check
 // read, against |redline_bytes|, and |simulated| stands for the console's
-// simulated low-memory condition.
+// simulated low-memory condition. After a kill the check waits for free memory
+// to go |debounce_bytes| above the redline, or |debounce_bytes| below
+// |free_bytes|.
 void oom_step(OomState* state, size_t free_bytes, size_t redline_bytes,
-              bool simulated, const OomOps& ops);
+              size_t debounce_bytes, bool simulated, const OomOps& ops);

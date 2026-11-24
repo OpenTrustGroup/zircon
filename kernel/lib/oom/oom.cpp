@@ -8,6 +8,7 @@
 
 #include "oom_priv.h"
 
+#include <kernel/event.h>
 #include <kernel/thread.h>
 #include <vm/pmm.h>
 #if WITH_USER_PAGER
@@ -44,6 +45,14 @@ static uint64_t oom_sleep_duration_ns TA_GUARDED(oom_mutex);
 
 // If the PMM has fewer than this many bytes free, start killing processes.
 static uint64_t oom_redline_bytes TA_GUARDED(oom_mutex);
+
+// After a kill, the thread waits for free memory to go this far above the
+// redline.
+static uint64_t oom_debounce_bytes TA_GUARDED(oom_mutex);
+
+// Signaled by the PMM when free memory leaves the range the thread waits on,
+// and by "oom stop" to wake the thread.
+static Event oom_mem_signal(EVENT_FLAG_AUTOUNSIGNAL);
 
 // True if the thread should print the current free value when it runs.
 static bool oom_printing TA_GUARDED(oom_mutex);
@@ -104,7 +113,7 @@ static size_t oom_evict(size_t, size_t) {
 #endif
 
 void oom_step(OomState* state, size_t free_bytes, size_t redline_bytes,
-              bool simulated, const OomOps& ops) {
+              size_t debounce_bytes, bool simulated, const OomOps& ops) {
     if (free_bytes >= redline_bytes && !simulated) {
         if (++state->loops_above_redline >= kRecoveredLoops) {
             state->eviction_only_loops = 0;
@@ -174,6 +183,14 @@ void oom_step(OomState* state, size_t free_bytes, size_t redline_bytes,
     } else if (remaining_bytes > 0) {
         ops.kill(ops.ctx, remaining_bytes);
         state->loops_above_redline = 0;
+        // Or until free memory falls a debounce below where it was: the
+        // killed job may free too little while others go on allocating.
+        // Upstream waits on the upper bound alone, as its delayed
+        // allocations (PMM_ALLOC_FLAG_CAN_WAIT) hold back the allocations
+        // that would make free memory fall further; this tree has none.
+        const size_t lower_bytes =
+            free_bytes > debounce_bytes ? free_bytes - debounce_bytes : 0;
+        ops.wait_after_kill(ops.ctx, lower_bytes, redline_bytes + debounce_bytes);
     }
 }
 
@@ -185,6 +202,31 @@ static size_t oom_evict_op(void*, size_t shortfall_bytes,
 
 static size_t oom_free_bytes_op(void*) {
     return pmm_count_free_pages() * PAGE_SIZE;
+}
+
+// As upstream's memory watchdog after a kill (F31 MemoryWatchdog::OnOom and
+// WaitForMemChange): pause for the system to quiesce, then sleep until the PMM
+// signals that free memory has gone above |upper_bytes| or below
+// |lower_bytes|, or that an allocation has failed. If it is outside those
+// already, there is nothing to wait for.
+static void oom_wait_after_kill_op(void*, size_t lower_bytes, size_t upper_bytes) {
+    thread_sleep_relative(ZX_MSEC(500));
+    // A signal left over from an earlier wait, or from "oom stop" racing the
+    // start of the thread, must not end this one.
+    oom_mem_signal.Unsignal();
+    if (!pmm_set_free_memory_signal(lower_bytes / PAGE_SIZE, upper_bytes / PAGE_SIZE,
+                                    &oom_mem_signal)) {
+        return;
+    }
+    {
+        // "oom stop" clears this and then signals, so a stop after this check
+        // still ends the wait.
+        AutoLock lock(&oom_mutex);
+        if (!oom_running) {
+            return;
+        }
+    }
+    oom_mem_signal.Wait(ZX_TIME_INFINITE);
 }
 
 static void oom_kill_op(void* ctx, size_t shortfall_bytes) {
@@ -205,6 +247,7 @@ static int oom_loop(void* arg) {
         bool simulated = false;
         bool printing = false;
         size_t redline_bytes = 0;
+        size_t debounce_bytes = 0;
         oom_lowmem_callback_t* lowmem_callback = nullptr;
         uint64_t sleep_duration_ns = 0;
         OomOps ops = {};
@@ -219,6 +262,7 @@ static int oom_loop(void* arg) {
             lowmem = free_bytes < oom_redline_bytes || oom_simulate_lowmem;
             simulated = oom_simulate_lowmem;
             redline_bytes = oom_redline_bytes;
+            debounce_bytes = oom_debounce_bytes;
             oom_simulate_lowmem = false;
 
             printing =
@@ -230,6 +274,7 @@ static int oom_loop(void* arg) {
         ops.evict = oom_evict_op;
         ops.free_bytes = oom_free_bytes_op;
         ops.kill = oom_kill_op;
+        ops.wait_after_kill = oom_wait_after_kill_op;
         ops.ctx = reinterpret_cast<void*>(lowmem_callback);
 
         if (printing) {
@@ -253,7 +298,7 @@ static int oom_loop(void* arg) {
         }
         last_free_bytes = free_bytes;
 
-        oom_step(&state, free_bytes, redline_bytes, simulated, ops);
+        oom_step(&state, free_bytes, redline_bytes, debounce_bytes, simulated, ops);
 
         thread_sleep_relative(sleep_duration_ns);
     }
@@ -277,7 +322,7 @@ static void start_thread_locked() TA_REQ(oom_mutex) {
 }
 
 void oom_init(bool enable, uint64_t sleep_duration_ns, size_t redline_bytes,
-              oom_lowmem_callback_t* lowmem_callback) {
+              size_t debounce_bytes, oom_lowmem_callback_t* lowmem_callback) {
     DEBUG_ASSERT(sleep_duration_ns > 0);
     DEBUG_ASSERT(redline_bytes > 0);
     DEBUG_ASSERT(lowmem_callback != nullptr);
@@ -287,6 +332,7 @@ void oom_init(bool enable, uint64_t sleep_duration_ns, size_t redline_bytes,
     oom_lowmem_callback = lowmem_callback;
     oom_sleep_duration_ns = sleep_duration_ns;
     oom_redline_bytes = redline_bytes;
+    oom_debounce_bytes = debounce_bytes;
     oom_printing = false;
     oom_simulate_lowmem = false;
     if (enable) {
@@ -324,6 +370,10 @@ static int cmd_oom(int argc, const cmd_args* argv, uint32_t flags) {
             zx_time_t deadline = current_time() + 4 * oom_sleep_duration_ns;
 
             lock.release();
+            // Wake the thread if it is waiting for free memory after a kill.
+            // It runs once the join below blocks; SignalNoResched, as nebula's
+            // Event::Signal does not reschedule, so that this builds on both.
+            oom_mem_signal.SignalNoResched();
             zx_status_t s = thread_join(t, nullptr, deadline);
             if (s == ZX_OK) {
                 printf("OOM thread stopped.\n");
@@ -348,6 +398,8 @@ static int cmd_oom(int argc, const cmd_args* argv, uint32_t flags) {
         char buf[MAX_FORMAT_SIZE_LEN];
         format_size_fixed(buf, sizeof(buf), oom_redline_bytes, 'M');
         printf("  redline: %s (%" PRIu64 " bytes)\n", buf, oom_redline_bytes);
+        format_size_fixed(buf, sizeof(buf), oom_debounce_bytes, 'M');
+        printf("  debounce: %s (%" PRIu64 " bytes)\n", buf, oom_debounce_bytes);
     } else if (strcmp(argv[1].str, "print") == 0) {
         oom_printing = !oom_printing;
         printf("OOM print is now %s\n", oom_printing ? "on" : "off");
