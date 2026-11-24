@@ -11,6 +11,7 @@ MODULE := $(LOCAL_DIR)
 MODULE_DEPS :=
 
 MODULE_SRCS := \
-	$(LOCAL_DIR)/oom.cpp
+	$(LOCAL_DIR)/oom.cpp \
+	$(LOCAL_DIR)/oom_tests.cpp
 
 include make/module.mk

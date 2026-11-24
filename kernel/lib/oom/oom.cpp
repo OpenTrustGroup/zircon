@@ -51,19 +51,6 @@ static bool oom_printing TA_GUARDED(oom_mutex);
 // True if the thread should simulate a low-memory condition on its next loop.
 static bool oom_simulate_lowmem TA_GUARDED(oom_mutex);
 
-// Eviction stands in for a kill at most this many loops in a row. An evicted
-// page that the next fault brings straight back frees memory only for an
-// instant, so a working set larger than memory would otherwise keep the loop
-// evicting forever and never reach the kill that ends the episode.
-constexpr int kMaxEvictionOnlyLoops = 3;
-
-// The eviction count above resets only once the free level has stayed above
-// the redline this many loops running. Eviction aims above the redline, so
-// the loop right after one is above it even when the evicted pages are
-// refaulted over the next few seconds; resetting there would let a slow
-// thrash evict forever without reaching the kill.
-constexpr int kRecoveredLoops = 3;
-
 // Eviction aims to leave the free level this far above the redline. Freeing
 // exactly the shortfall leaves it sitting on the redline, where the next
 // allocation trips it again.
@@ -88,7 +75,9 @@ constexpr size_t kEvictionMarginPercent = 25;
 // kernel lends a priority one level deep only: a holder blocked on a VMO lock
 // does not pass it on to that lock's owner. Console eviction is a debugging
 // tool, and giving the OOM thread its own concurrent eviction would just
-// overshoot the target.
+// overshoot the target. Because of that wait, the shortfall measured before
+// the call can be stale by the time it returns; oom_step reads the free level
+// again.
 #if WITH_USER_PAGER
 static size_t oom_evict(size_t shortfall_bytes, size_t redline_bytes) {
     const size_t free_target_bytes =
@@ -128,23 +117,33 @@ void oom_step(OomState* state, size_t free_bytes, size_t redline_bytes,
     // Reclaim pager-backed memory before killing anything: a page that
     // is still clean in its pager can be evicted and faulted back in,
     // which is far cheaper than losing a job. The kill callback runs
-    // only when eviction leaves part of the shortfall unsatisfied, and
-    // is passed that part, though the kernel's callback kills a whole
-    // job whatever the size.
+    // only when the free level is still below the redline after
+    // eviction, and is passed what is missing, though the kernel's
+    // callback kills a whole job whatever the size.
     //
-    // Eviction is given up on once it has answered the shortfall
-    // |kMaxEvictionOnlyLoops| times without the free level staying off
-    // the redline for |kRecoveredLoops| loops in between, so that
-    // refaulting cannot keep the kill away indefinitely. Once the
-    // killer takes over it keeps running every low loop until the free
-    // level has recovered.
+    // Eviction is given up on once it has answered the shortfall,
+    // alone or with another eviction in flight, |kMaxEvictionOnlyLoops|
+    // times without the free level staying off the redline for
+    // |kRecoveredLoops| loops in between, so that refaulting cannot
+    // keep the kill away indefinitely. Once the killer takes over it
+    // keeps running every low loop until the free level has recovered.
     //
     // A simulated condition skips eviction altogether. Its shortfall is
     // a fixed 512KB that says nothing about the real free level, and
     // eviction would answer it on almost any system, leaving no way to
     // exercise the killer from the console. Use "scanner reclaim" and
     // "scanner reclaim_all" to drive eviction instead.
+    //
+    // Eviction waits for any eviction already in flight, which may free
+    // everything evictable meanwhile and leave this one nothing to evict
+    // although the free level is now well off the redline. So when
+    // eviction alone does not answer the shortfall, the free level is
+    // read again, and only what is still missing is left for the killer.
+    // A check whose shortfall went away while eviction waited, freeing
+    // nothing itself, neither kills nor counts towards the eviction-only
+    // limit, and leaves the count of checks off the redline as it was.
     size_t evicted_bytes = 0;
+    size_t remaining_bytes = shortfall_bytes;
     if (!simulated && state->eviction_only_loops < kMaxEvictionOnlyLoops) {
         evicted_bytes = ops.evict(ops.ctx, shortfall_bytes, redline_bytes);
         if (evicted_bytes > 0) {
@@ -153,19 +152,39 @@ void oom_step(OomState* state, size_t free_bytes, size_t redline_bytes,
             printf("OOM: evicted %s of pager-backed memory\n",
                    evicted_buf);
         }
+        if (evicted_bytes >= shortfall_bytes) {
+            remaining_bytes = 0;
+        } else {
+#if WITH_USER_PAGER
+            const size_t now_free_bytes = ops.free_bytes(ops.ctx);
+            remaining_bytes = now_free_bytes < redline_bytes
+                                  ? redline_bytes - now_free_bytes
+                                  : 0;
+#else
+            // Without the user pager eviction waits for nothing, so the
+            // shortfall just measured still stands.
+            remaining_bytes = shortfall_bytes - evicted_bytes;
+#endif
+        }
     }
-    if (evicted_bytes >= shortfall_bytes) {
+    if (evicted_bytes >= shortfall_bytes ||
+        (evicted_bytes > 0 && remaining_bytes == 0)) {
         state->eviction_only_loops++;
-    } else {
-        ops.kill(ops.ctx, shortfall_bytes - evicted_bytes);
+        state->loops_above_redline = 0;
+    } else if (remaining_bytes > 0) {
+        ops.kill(ops.ctx, remaining_bytes);
+        state->loops_above_redline = 0;
     }
-    state->loops_above_redline = 0;
 }
 
 // The thread's OomOps: |ctx| is the kill callback given to oom_init.
 static size_t oom_evict_op(void*, size_t shortfall_bytes,
                            size_t redline_bytes) {
     return oom_evict(shortfall_bytes, redline_bytes);
+}
+
+static size_t oom_free_bytes_op(void*) {
+    return pmm_count_free_pages() * PAGE_SIZE;
 }
 
 static void oom_kill_op(void* ctx, size_t shortfall_bytes) {
@@ -209,6 +228,7 @@ static int oom_loop(void* arg) {
             sleep_duration_ns = oom_sleep_duration_ns;
         }
         ops.evict = oom_evict_op;
+        ops.free_bytes = oom_free_bytes_op;
         ops.kill = oom_kill_op;
         ops.ctx = reinterpret_cast<void*>(lowmem_callback);
 
