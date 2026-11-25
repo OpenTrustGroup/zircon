@@ -51,6 +51,7 @@ static bool oom_printing TA_GUARDED(oom_mutex);
 // True if the thread should simulate a low-memory condition on its next loop.
 static bool oom_simulate_lowmem TA_GUARDED(oom_mutex);
 
+#if WITH_USER_PAGER
 // Eviction aims to leave the free level this far above the redline. Freeing
 // exactly the shortfall leaves it sitting on the redline, where the next
 // allocation trips it again.
@@ -78,7 +79,6 @@ constexpr size_t kEvictionMarginPercent = 25;
 // overshoot the target. Because of that wait, the shortfall measured before
 // the call can be stale by the time it returns; oom_step reads the free level
 // again.
-#if WITH_USER_PAGER
 static size_t oom_evict(size_t shortfall_bytes, size_t redline_bytes) {
     const size_t free_target_bytes =
         redline_bytes + redline_bytes * kEvictionMarginPercent / 100;
