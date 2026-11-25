@@ -78,6 +78,11 @@ bool pmm_set_free_memory_signal(uint64_t free_lower_bound, uint64_t free_upper_b
 
 // True once an allocation has failed for want of free pages.
 bool pmm_has_alloc_failed_no_mem();
+
+// As pmm_has_alloc_failed_no_mem, but clears the failure, so that the next one
+// is reported, and signals a set event, anew. Upstream keeps the failure for
+// good: with its default OOM behavior, a reboot, nothing comes after it.
+bool pmm_take_alloc_failed_no_mem();
 #endif
 
 // Return amount of physical memory in system, in bytes.

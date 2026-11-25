@@ -181,23 +181,36 @@ less physical memory than physically present.
 
 ## kernel.oom.debounce-mb=\<num>
 
-This option (1 MB by default) specifies how far free memory must go above
-`kernel.oom.redline-mb` before the out-of-memory (OOM) thread checks again
-after killing a job. Killing is asynchronous, so the thread waits for the
-killed job's memory to come back rather than killing another job meanwhile; it
-checks again sooner if free memory falls this far below where it was at the
-kill. As upstream's `kernel.oom.debounce-mb`.
+This option (1 MB by default) specifies how far free memory must go past
+`kernel.oom.redline-mb` for the out-of-memory (OOM) thread to change state:
+free memory must go this far below the redline for the thread to act, and,
+after a kill, this far above it before the thread checks again. Killing is
+asynchronous, so the thread waits for the killed job's memory to come back
+rather than killing another job meanwhile; it checks again sooner if free
+memory falls this far below where it was at the kill. It must be less than
+the redline: with `kernel.oom.enable` on, the kernel panics at boot otherwise,
+and `k oom start` refuses to start the thread. As upstream's
+`kernel.oom.debounce-mb`.
 
 ## kernel.oom.enable=\<bool>
 
 This option (true by default) turns on the out-of-memory (OOM) kernel thread,
-which kills processes when the PMM has less than `kernel.oom.redline_mb` free
-memory, sleeping for `kernel.oom.sleep_sec` between checks.
+which kills processes when the PMM has less than `kernel.oom.redline-mb` free
+memory. The thread sleeps until the PMM signals a change in free memory.
 
 The OOM thread can be manually started/stopped at runtime with the `k oom start`
 and `k oom stop` commands, and `k oom info` will show the current state.
 
 See `k oom` for a list of all OOM kernel commands.
+
+## kernel.oom.eviction-delta-at-oom-mb=\<num>
+
+This option (10 MB by default) specifies how much the out-of-memory (OOM)
+thread asks each synchronous eviction to free when free memory is below
+`kernel.oom.redline-mb`. The thread evicts again while eviction frees something
+and free memory is not yet `kernel.oom.debounce-mb` above the redline, and kills
+a job only after that. As
+upstream's `kernel.oom.eviction-delta-at-oom-mb`.
 
 ## kernel.oom.redline-mb=\<num>
 
@@ -208,13 +221,13 @@ processes.
 The `k oom info` command will show the current value of this and other
 parameters.
 
-## kernel.oom.sleep-sec=\<num>
+## kernel.oom.trigger-on-alloc-failure=\<bool>
 
-This option (1 second by default) specifies how long the out-of-memory (OOM)
-kernel thread should sleep between checks.
-
-The `k oom info` command will show the current value of this and other
-parameters.
+This option (true by default) controls whether a page that the PMM cannot
+allocate because none is free makes the out-of-memory (OOM) thread kill a job,
+whatever the free level. A request for more pages than are free fails without
+counting as such a failure. Each failure calls for one kill. As upstream's
+`kernel.oom.trigger-on-alloc-failure`.
 
 ## kernel.mexec-pci-shutdown=\<bool>
 

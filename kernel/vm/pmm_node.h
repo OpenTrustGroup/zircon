@@ -60,6 +60,7 @@ public:
     bool SetFreeMemorySignal(uint64_t free_lower_bound, uint64_t free_upper_bound,
                              Event* event);
     bool has_alloc_failed_no_mem() const;
+    bool take_alloc_failed_no_mem();
 
 private:
     fbl::Canary<fbl::magic("PNOD")> canary_;

@@ -40,66 +40,49 @@ static thread_t* oom_thread TA_GUARDED(oom_mutex);
 // True if the thread should keep running.
 static bool oom_running TA_GUARDED(oom_mutex);
 
-// How long the OOM thread sleeps between checks.
-static uint64_t oom_sleep_duration_ns TA_GUARDED(oom_mutex);
-
 // If the PMM has fewer than this many bytes free, start killing processes.
 static uint64_t oom_redline_bytes TA_GUARDED(oom_mutex);
 
-// After a kill, the thread waits for free memory to go this far above the
-// redline.
+// How far free memory must go past the redline to change level.
 static uint64_t oom_debounce_bytes TA_GUARDED(oom_mutex);
 
-// Signaled by the PMM when free memory leaves the range the thread waits on,
-// and by "oom stop" to wake the thread.
+// How much each synchronous eviction below the redline asks for.
+static uint64_t oom_eviction_delta_bytes TA_GUARDED(oom_mutex);
+
+// Whether an allocation that failed for want of free pages calls for a kill.
+static bool oom_trigger_on_alloc_failure TA_GUARDED(oom_mutex);
+
+// Signaled by the PMM when free memory leaves the range the thread waits on or
+// an allocation fails, and by the console to wake the thread.
 static Event oom_mem_signal(EVENT_FLAG_AUTOUNSIGNAL);
 
 // True if the thread should print the current free value when it runs.
 static bool oom_printing TA_GUARDED(oom_mutex);
 
-// True if the thread should simulate a low-memory condition on its next loop.
+// True if the thread should simulate a low-memory condition on its next pass.
 static bool oom_simulate_lowmem TA_GUARDED(oom_mutex);
 
-#if WITH_USER_PAGER
-// Eviction aims to leave the free level this far above the redline. Freeing
-// exactly the shortfall leaves it sitting on the redline, where the next
-// allocation trips it again.
-constexpr size_t kEvictionMarginPercent = 25;
-
-// Evicts pager-backed memory to answer a |shortfall_bytes| shortfall against
-// |redline_bytes|, returning the number of bytes freed. Upstream drives
-// eviction from a memory pressure watchdog that trips at a level above the OOM
-// redline; this tree has only the OOM thread, so the attempt is made here
-// instead. The alternative at this point is killing a job, so pages are taken
-// from the newest queues as well as the oldest rather than from the oldest
-// alone. The active queues are still left alone, but they hold only pages
-// supplied, hinted or looked up through the kernel within the last couple of
-// aging intervals. An access through a mapping is not seen, so a page used only
-// through a mapping ages out like any other and can be evicted here, to be
-// faulted back in from the pager. TODO(OT-241): harvest the accessed bits.
+// Evicts pager-backed memory, aiming to free at least |min_bytes|, and returns
+// the number of bytes freed, as upstream's synchronous eviction at the OOM
+// level (F31 MemoryWatchdog::WorkerThread). The alternative at this point is
+// killing a job, so pages are taken from the newest queues as well as the
+// oldest rather than from the oldest alone. The active queues are still left
+// alone, but they hold only pages supplied, hinted or looked up through the
+// kernel within the last couple of aging intervals.
 //
 // This runs inline on the OOM thread and waits for any eviction already in
-// flight, so a console "scanner reclaim_all" can delay the kill. The wait is on
-// the evictor's mutex, which lends the OOM thread's priority to the holder, so
-// the delay is the rest of that eviction at the OOM thread's priority. The
-// kernel lends a priority one level deep only: a holder blocked on a VMO lock
-// does not pass it on to that lock's owner. Console eviction is a debugging
-// tool, and giving the OOM thread its own concurrent eviction would just
-// overshoot the target. Because of that wait, the shortfall measured before
-// the call can be stale by the time it returns; oom_step reads the free level
-// again.
-static size_t oom_evict(size_t shortfall_bytes, size_t redline_bytes) {
-    const size_t free_target_bytes =
-        redline_bytes + redline_bytes * kEvictionMarginPercent / 100;
+// flight, such as a console "scanner reclaim_all". The thread reads the free
+// level again after each eviction, so what such an eviction frees counts too.
+#if WITH_USER_PAGER
+static size_t oom_evict(size_t min_bytes) {
     // The target is this call's own. The one-shot target the console and
     // the eviction thread share could be overwritten, or taken by them,
-    // between setting it here and evicting from it, which would leave the
-    // kill to cover a shortfall that eviction was meant to.
+    // between setting it here and evicting from it.
     const Evictor::EvictedPageCounts counts =
         pmm_evictor().EvictFromExternalTarget(Evictor::EvictionTarget{
             .pending = true,
-            .free_pages_target = free_target_bytes / PAGE_SIZE,
-            .min_pages_to_free = shortfall_bytes / PAGE_SIZE,
+            .free_pages_target = 0,
+            .min_pages_to_free = min_bytes / PAGE_SIZE,
             .level = Evictor::EvictionLevel::IncludeNewest,
             .print_counts = false,
         });
@@ -107,130 +90,187 @@ static size_t oom_evict(size_t shortfall_bytes, size_t redline_bytes) {
 }
 #else
 // Without the user pager there are no pager-backed pages to reclaim.
-static size_t oom_evict(size_t, size_t) {
+static size_t oom_evict(size_t) {
     return 0;
 }
 #endif
 
-void oom_step(OomState* state, size_t free_bytes, size_t redline_bytes,
-              size_t debounce_bytes, bool simulated, const OomOps& ops) {
-    if (free_bytes >= redline_bytes && !simulated) {
-        if (++state->loops_above_redline >= kRecoveredLoops) {
-            state->eviction_only_loops = 0;
+bool oom_config_valid(const OomConfig& config) {
+    return config.redline_bytes > config.debounce_bytes;
+}
+
+void oom_level_bounds(OomLevel level, const OomConfig& config, size_t* lower_bytes,
+                      size_t* upper_bytes) {
+    if (level == OomLevel::kOutOfMemory) {
+        *lower_bytes = 0;
+        *upper_bytes = config.redline_bytes + config.debounce_bytes;
+    } else {
+        *lower_bytes = config.redline_bytes > config.debounce_bytes
+                           ? config.redline_bytes - config.debounce_bytes
+                           : 0;
+        *upper_bytes = SIZE_MAX;
+    }
+}
+
+OomLevel oom_calculate_level(OomLevel level, size_t free_bytes, const OomConfig& config) {
+    size_t lower_bytes, upper_bytes;
+    oom_level_bounds(level, config, &lower_bytes, &upper_bytes);
+    if (free_bytes >= lower_bytes && free_bytes <= upper_bytes) {
+        return level;
+    }
+    return free_bytes > config.redline_bytes ? OomLevel::kNormal : OomLevel::kOutOfMemory;
+}
+
+void oom_step(OomState* state, const OomConfig& config, bool simulated, const OomOps& ops) {
+    size_t free_bytes = ops.free_bytes(ops.ctx);
+    state->level = oom_calculate_level(state->level, free_bytes, config);
+
+    // Out of memory: evict synchronously, a delta at a time, for as long as
+    // eviction frees something and free memory is not yet a debounce above
+    // the redline (the out-of-memory level's upper bound). A
+    // page that is still clean in its pager can be evicted and faulted back
+    // in, which is far cheaper than losing a job. A simulated condition skips
+    // eviction, which would answer it on almost any system and leave no way to
+    // exercise the killer from the console.
+    if (state->level == OomLevel::kOutOfMemory && !simulated) {
+#if WITH_USER_PAGER
+        printf("OOM: beginning reclamation to avoid OOM\n");
+#endif
+        while (state->level == OomLevel::kOutOfMemory) {
+            const size_t evicted_bytes = ops.evict(ops.ctx, config.eviction_delta_bytes);
+            // Read the free level after every eviction, the last one too:
+            // eviction waits for any already in flight, which may have freed
+            // enough meanwhile and left this one nothing to evict.
+            free_bytes = ops.free_bytes(ops.ctx);
+            state->level = oom_calculate_level(state->level, free_bytes, config);
+            if (evicted_bytes == 0) {
+#if WITH_USER_PAGER
+                if (state->level == OomLevel::kOutOfMemory) {
+                    printf("OOM: found no pages to evict\n");
+                }
+#endif
+                break;
+            }
         }
+    }
+
+    // An allocation that failed for want of free pages calls for a kill
+    // whatever the free level, as upstream's kernel.oom.trigger-on-alloc-failure:
+    // whoever saw it fail may be wedged. Upstream latches the failure for good,
+    // which its default behavior, a reboot, never comes back from; with only
+    // job kills here, each failure is taken once, and the next one calls for
+    // another kill.
+    bool kill = state->level == OomLevel::kOutOfMemory || simulated;
+    if (config.trigger_on_alloc_failure && ops.take_alloc_failure(ops.ctx)) {
+        printf("OOM: an allocation failed for want of memory, killing\n");
+        kill = true;
+    }
+
+    if (kill) {
+        const size_t shortfall_bytes =
+            simulated ? 512 * 1024
+                      : (free_bytes < config.redline_bytes ? config.redline_bytes - free_bytes
+                                                           : 0);
+        ops.kill(ops.ctx, shortfall_bytes);
+        // Killing is asynchronous: the job's memory comes back only once its
+        // processes have died, and a dying process no longer counts as
+        // running, so a pass now would skip the job and kill the next one.
+        // Wait for free memory to come back above the redline instead.
+        //
+        // Or for it to fall a debounce below where it was at the kill: the
+        // killed job may free too little while others go on allocating.
+        // Upstream waits on the upper bound alone, as its delayed allocations
+        // (PMM_ALLOC_FLAG_CAN_WAIT) hold back the allocations that would make
+        // free memory fall further; this tree has none, so without a lower
+        // bound nothing would happen until an allocation failed.
+        const size_t lower_bytes =
+            free_bytes > config.debounce_bytes ? free_bytes - config.debounce_bytes : 0;
+        ops.wait_after_kill(ops.ctx, lower_bytes,
+                            config.redline_bytes + config.debounce_bytes);
         return;
     }
-    const size_t shortfall_bytes =
-        simulated ? 512 * 1024 : redline_bytes - free_bytes;
 
-    // Reclaim pager-backed memory before killing anything: a page that
-    // is still clean in its pager can be evicted and faulted back in,
-    // which is far cheaper than losing a job. The kill callback runs
-    // only when the free level is still below the redline after
-    // eviction, and is passed what is missing, though the kernel's
-    // callback kills a whole job whatever the size.
-    //
-    // Eviction is given up on once it has answered the shortfall,
-    // alone or with another eviction in flight, |kMaxEvictionOnlyLoops|
-    // times without the free level staying off the redline for
-    // |kRecoveredLoops| loops in between, so that refaulting cannot
-    // keep the kill away indefinitely. Once the killer takes over it
-    // keeps running every low loop until the free level has recovered.
-    //
-    // A simulated condition skips eviction altogether. Its shortfall is
-    // a fixed 512KB that says nothing about the real free level, and
-    // eviction would answer it on almost any system, leaving no way to
-    // exercise the killer from the console. Use "scanner reclaim" and
-    // "scanner reclaim_all" to drive eviction instead.
-    //
-    // Eviction waits for any eviction already in flight, which may free
-    // everything evictable meanwhile and leave this one nothing to evict
-    // although the free level is now well off the redline. So when
-    // eviction alone does not answer the shortfall, the free level is
-    // read again, and only what is still missing is left for the killer.
-    // A check whose shortfall went away while eviction waited, freeing
-    // nothing itself, neither kills nor counts towards the eviction-only
-    // limit, and leaves the count of checks off the redline as it was.
-    size_t evicted_bytes = 0;
-    size_t remaining_bytes = shortfall_bytes;
-    if (!simulated && state->eviction_only_loops < kMaxEvictionOnlyLoops) {
-        evicted_bytes = ops.evict(ops.ctx, shortfall_bytes, redline_bytes);
-        if (evicted_bytes > 0) {
-            char evicted_buf[MAX_FORMAT_SIZE_LEN];
-            format_size(evicted_buf, sizeof(evicted_buf), evicted_bytes);
-            printf("OOM: evicted %s of pager-backed memory\n",
-                   evicted_buf);
-        }
-        if (evicted_bytes >= shortfall_bytes) {
-            remaining_bytes = 0;
-        } else {
-#if WITH_USER_PAGER
-            const size_t now_free_bytes = ops.free_bytes(ops.ctx);
-            remaining_bytes = now_free_bytes < redline_bytes
-                                  ? redline_bytes - now_free_bytes
-                                  : 0;
-#else
-            // Without the user pager eviction waits for nothing, so the
-            // shortfall just measured still stands.
-            remaining_bytes = shortfall_bytes - evicted_bytes;
-#endif
-        }
-    }
-    if (evicted_bytes >= shortfall_bytes ||
-        (evicted_bytes > 0 && remaining_bytes == 0)) {
-        state->eviction_only_loops++;
-        state->loops_above_redline = 0;
-    } else if (remaining_bytes > 0) {
-        ops.kill(ops.ctx, remaining_bytes);
-        state->loops_above_redline = 0;
-        // Or until free memory falls a debounce below where it was: the
-        // killed job may free too little while others go on allocating.
-        // Upstream waits on the upper bound alone, as its delayed
-        // allocations (PMM_ALLOC_FLAG_CAN_WAIT) hold back the allocations
-        // that would make free memory fall further; this tree has none.
-        const size_t lower_bytes =
-            free_bytes > debounce_bytes ? free_bytes - debounce_bytes : 0;
-        ops.wait_after_kill(ops.ctx, lower_bytes, redline_bytes + debounce_bytes);
-    }
+    size_t lower_bytes, upper_bytes;
+    oom_level_bounds(state->level, config, &lower_bytes, &upper_bytes);
+    ops.wait_for_change(ops.ctx, lower_bytes, upper_bytes);
 }
 
 // The thread's OomOps: |ctx| is the kill callback given to oom_init.
-static size_t oom_evict_op(void*, size_t shortfall_bytes,
-                           size_t redline_bytes) {
-    return oom_evict(shortfall_bytes, redline_bytes);
-}
-
 static size_t oom_free_bytes_op(void*) {
     return pmm_count_free_pages() * PAGE_SIZE;
 }
 
-// As upstream's memory watchdog after a kill (F31 MemoryWatchdog::OnOom and
-// WaitForMemChange): pause for the system to quiesce, then sleep until the PMM
-// signals that free memory has gone above |upper_bytes| or below
-// |lower_bytes|, or that an allocation has failed. If it is outside those
-// already, there is nothing to wait for.
-static void oom_wait_after_kill_op(void*, size_t lower_bytes, size_t upper_bytes) {
-    thread_sleep_relative(ZX_MSEC(500));
-    // A signal left over from an earlier wait, or from "oom stop" racing the
-    // start of the thread, must not end this one.
-    oom_mem_signal.Unsignal();
-    if (!pmm_set_free_memory_signal(lower_bytes / PAGE_SIZE, upper_bytes / PAGE_SIZE,
-                                    &oom_mem_signal)) {
-        return;
-    }
-    {
-        // "oom stop" clears this and then signals, so a stop after this check
-        // still ends the wait.
-        AutoLock lock(&oom_mutex);
-        if (!oom_running) {
-            return;
-        }
-    }
-    oom_mem_signal.Wait(ZX_TIME_INFINITE);
+static size_t oom_evict_op(void*, size_t min_bytes) {
+    return oom_evict(min_bytes);
+}
+
+static bool oom_take_alloc_failure_op(void*) {
+    return pmm_take_alloc_failed_no_mem();
 }
 
 static void oom_kill_op(void* ctx, size_t shortfall_bytes) {
     reinterpret_cast<oom_lowmem_callback_t*>(ctx)(shortfall_bytes);
+}
+
+zx_status_t oom_wait(Event* event, size_t lower_bytes, size_t upper_bytes, zx_time_t deadline,
+                     const OomWaitOps& ops) {
+    // As upstream, wait again after a wake-up that nothing below explains: a
+    // signal set for an earlier range can go out after the Unsignal, and the
+    // PMM signals an allocation failure even with the trigger off.
+    while (true) {
+        // A signal left over from an earlier wait must not end this one. It
+        // is cleared before arming, so a signal that goes out once armed,
+        // before the Wait, is kept: the event stays signaled for a waiter.
+        event->Unsignal();
+        if (!ops.arm(ops.ctx, lower_bytes, upper_bytes, event)) {
+            return ZX_OK;
+        }
+        // Checked once armed, so that what is set before the check returns
+        // here and what is set after it signals the event.
+        if (ops.should_not_wait(ops.ctx)) {
+            return ZX_OK;
+        }
+        const zx_status_t status = event->Wait(deadline);
+        if (status != ZX_OK) {
+            return status;
+        }
+    }
+}
+
+static bool oom_arm_op(void*, size_t lower_bytes, size_t upper_bytes, Event* event) {
+    return pmm_set_free_memory_signal(lower_bytes / PAGE_SIZE, upper_bytes / PAGE_SIZE, event);
+}
+
+static bool oom_should_not_wait_op(void*) {
+    // The console sets these and then signals.
+    AutoLock lock(&oom_mutex);
+    if (!oom_running || oom_simulate_lowmem) {
+        return true;
+    }
+    // The PMM signals only the first failure since the thread took the last
+    // one, so check for one that came before the signal was set.
+    return oom_trigger_on_alloc_failure && pmm_has_alloc_failed_no_mem();
+}
+
+// Sleeps until the PMM signals that free memory has left
+// [|lower_bytes|, |upper_bytes|] or that an allocation has failed, or the
+// console wakes the thread, as upstream's MemoryWatchdog::WaitForMemChange.
+static void oom_wait_for_pmm(size_t lower_bytes, size_t upper_bytes) {
+    OomWaitOps ops = {};
+    ops.arm = oom_arm_op;
+    ops.should_not_wait = oom_should_not_wait_op;
+    oom_wait(&oom_mem_signal, lower_bytes, upper_bytes, ZX_TIME_INFINITE, ops);
+}
+
+static void oom_wait_for_change_op(void*, size_t lower_bytes, size_t upper_bytes) {
+    oom_wait_for_pmm(lower_bytes, upper_bytes);
+}
+
+// As upstream's memory watchdog after a kill (F31 MemoryWatchdog::OnOom):
+// pause for the system to quiesce, then wait for free memory to come back.
+static void oom_wait_after_kill_op(void*, size_t lower_bytes, size_t upper_bytes) {
+    thread_sleep_relative(ZX_MSEC(500));
+    oom_wait_for_pmm(lower_bytes, upper_bytes);
 }
 
 static int oom_loop(void* arg) {
@@ -243,14 +283,10 @@ static int oom_loop(void* arg) {
     while (true) {
         const size_t free_bytes = pmm_count_free_pages() * PAGE_SIZE;
 
-        bool lowmem = false;
         bool simulated = false;
         bool printing = false;
-        size_t redline_bytes = 0;
-        size_t debounce_bytes = 0;
+        OomConfig config = {};
         oom_lowmem_callback_t* lowmem_callback = nullptr;
-        uint64_t sleep_duration_ns = 0;
-        OomOps ops = {};
         {
             AutoLock lock(&oom_mutex);
             if (!oom_running) {
@@ -259,22 +295,25 @@ static int oom_loop(void* arg) {
             if (oom_simulate_lowmem) {
                 printf("OOM: simulating low-memory situation\n");
             }
-            lowmem = free_bytes < oom_redline_bytes || oom_simulate_lowmem;
             simulated = oom_simulate_lowmem;
-            redline_bytes = oom_redline_bytes;
-            debounce_bytes = oom_debounce_bytes;
             oom_simulate_lowmem = false;
+            config.redline_bytes = oom_redline_bytes;
+            config.debounce_bytes = oom_debounce_bytes;
+            config.eviction_delta_bytes = oom_eviction_delta_bytes;
+            config.trigger_on_alloc_failure = oom_trigger_on_alloc_failure;
 
-            printing =
-                lowmem || (oom_printing && free_bytes != last_free_bytes);
+            printing = free_bytes < oom_redline_bytes || simulated ||
+                       (oom_printing && free_bytes != last_free_bytes);
             lowmem_callback = oom_lowmem_callback;
             DEBUG_ASSERT(lowmem_callback != nullptr);
-            sleep_duration_ns = oom_sleep_duration_ns;
         }
-        ops.evict = oom_evict_op;
+        OomOps ops = {};
         ops.free_bytes = oom_free_bytes_op;
+        ops.evict = oom_evict_op;
+        ops.take_alloc_failure = oom_take_alloc_failure_op;
         ops.kill = oom_kill_op;
         ops.wait_after_kill = oom_wait_after_kill_op;
+        ops.wait_for_change = oom_wait_for_change_op;
         ops.ctx = reinterpret_cast<void*>(lowmem_callback);
 
         if (printing) {
@@ -298,9 +337,7 @@ static int oom_loop(void* arg) {
         }
         last_free_bytes = free_bytes;
 
-        oom_step(&state, free_bytes, redline_bytes, debounce_bytes, simulated, ops);
-
-        thread_sleep_relative(sleep_duration_ns);
+        oom_step(&state, config, simulated, ops);
     }
 
     return 0;
@@ -309,6 +346,14 @@ static int oom_loop(void* arg) {
 static void start_thread_locked() TA_REQ(oom_mutex) {
     DEBUG_ASSERT(oom_thread == nullptr);
     DEBUG_ASSERT(oom_running == false);
+    OomConfig config = {};
+    config.redline_bytes = oom_redline_bytes;
+    config.debounce_bytes = oom_debounce_bytes;
+    if (!oom_config_valid(config)) {
+        printf("OOM: not starting: kernel.oom.redline-mb must be above "
+               "kernel.oom.debounce-mb\n");
+        return;
+    }
     thread_t* t = thread_create("oom", oom_loop, nullptr,
                                 HIGH_PRIORITY, DEFAULT_STACK_SIZE);
     if (t != nullptr) {
@@ -321,21 +366,28 @@ static void start_thread_locked() TA_REQ(oom_mutex) {
     }
 }
 
-void oom_init(bool enable, uint64_t sleep_duration_ns, size_t redline_bytes,
-              size_t debounce_bytes, oom_lowmem_callback_t* lowmem_callback) {
-    DEBUG_ASSERT(sleep_duration_ns > 0);
-    DEBUG_ASSERT(redline_bytes > 0);
+void oom_init(bool enable, size_t redline_bytes, size_t debounce_bytes,
+              size_t eviction_delta_bytes, bool trigger_on_alloc_failure,
+              oom_lowmem_callback_t* lowmem_callback) {
     DEBUG_ASSERT(lowmem_callback != nullptr);
 
     AutoLock lock(&oom_mutex);
     DEBUG_ASSERT(oom_lowmem_callback == nullptr);
     oom_lowmem_callback = lowmem_callback;
-    oom_sleep_duration_ns = sleep_duration_ns;
     oom_redline_bytes = redline_bytes;
     oom_debounce_bytes = debounce_bytes;
+    oom_eviction_delta_bytes = eviction_delta_bytes;
+    oom_trigger_on_alloc_failure = trigger_on_alloc_failure;
     oom_printing = false;
     oom_simulate_lowmem = false;
     if (enable) {
+        // As upstream, which checks its watermarks only with the OOM
+        // response enabled (F31 MemoryWatchdog::Init): with it off, the
+        // values go unused, and "oom start" refuses them if they are bad.
+        OomConfig config = {};
+        config.redline_bytes = redline_bytes;
+        config.debounce_bytes = debounce_bytes;
+        ASSERT(oom_config_valid(config));
         start_thread_locked();
     } else {
         printf("OOM: thread disabled\n");
@@ -349,7 +401,7 @@ static int cmd_oom(int argc, const cmd_args* argv, uint32_t flags) {
         printf("oom start  : ensure that the OOM thread is running\n");
         printf("oom stop   : ensure that the OOM thread is not running\n");
         printf("oom info   : dump OOM params/state\n");
-        printf("oom print  : continually print free memory (toggle)\n");
+        printf("oom print  : print free memory whenever the thread wakes (toggle)\n");
         printf("oom lowmem : act as if the redline was just hit (once)\n");
         return -1;
     }
@@ -367,12 +419,13 @@ static int cmd_oom(int argc, const cmd_args* argv, uint32_t flags) {
             oom_running = false;
             thread_t* t = oom_thread;
             oom_thread = nullptr;
-            zx_time_t deadline = current_time() + 4 * oom_sleep_duration_ns;
+            // Long enough for a pass's evictions and its pause after a kill.
+            zx_time_t deadline = current_time() + ZX_SEC(10);
 
             lock.release();
-            // Wake the thread if it is waiting for free memory after a kill.
-            // It runs once the join below blocks; SignalNoResched, as nebula's
-            // Event::Signal does not reschedule, so that this builds on both.
+            // Wake the thread if it is waiting. It runs once the join below
+            // blocks; SignalNoResched, as nebula's Event::Signal does not
+            // reschedule, so that this builds on both.
             oom_mem_signal.SignalNoResched();
             zx_status_t s = thread_join(t, nullptr, deadline);
             if (s == ZX_OK) {
@@ -392,23 +445,28 @@ static int cmd_oom(int argc, const cmd_args* argv, uint32_t flags) {
         printf("  simulating lowmem: %s\n",
                oom_simulate_lowmem ? "true" : "false");
 
-        printf("  sleep duration: %" PRIu64 "ms\n",
-               oom_sleep_duration_ns / 1000000);
-
         char buf[MAX_FORMAT_SIZE_LEN];
         format_size_fixed(buf, sizeof(buf), oom_redline_bytes, 'M');
         printf("  redline: %s (%" PRIu64 " bytes)\n", buf, oom_redline_bytes);
         format_size_fixed(buf, sizeof(buf), oom_debounce_bytes, 'M');
         printf("  debounce: %s (%" PRIu64 " bytes)\n", buf, oom_debounce_bytes);
+        format_size_fixed(buf, sizeof(buf), oom_eviction_delta_bytes, 'M');
+        printf("  eviction delta: %s (%" PRIu64 " bytes)\n", buf,
+               oom_eviction_delta_bytes);
+        printf("  trigger on alloc failure: %s\n",
+               oom_trigger_on_alloc_failure ? "true" : "false");
     } else if (strcmp(argv[1].str, "print") == 0) {
         oom_printing = !oom_printing;
         printf("OOM print is now %s\n", oom_printing ? "on" : "off");
     } else if (strcmp(argv[1].str, "lowmem") == 0) {
         oom_simulate_lowmem = true;
+        // Wake the thread for the simulated pass, at the next reschedule.
+        oom_mem_signal.SignalNoResched();
     } else {
         printf("Unrecognized subcommand '%s'\n", argv[1].str);
         goto usage;
     }
+
     return 0;
 }
 

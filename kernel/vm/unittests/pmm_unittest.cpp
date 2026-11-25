@@ -181,6 +181,31 @@ bool free_memory_signal_alloc_failure_test() {
     END_TEST;
 }
 
+// Taking the allocation failure clears it, so that the next failure signals a
+// set event anew.
+bool free_memory_signal_failure_taken_test() {
+    BEGIN_TEST;
+    ManagedPmmNode managed;
+    ASSERT_TRUE(managed.ok(), "");
+    PmmNode& node = managed.node();
+    Event event(EVENT_FLAG_AUTOUNSIGNAL);
+    list_node pages = LIST_INITIAL_VALUE(pages);
+    auto free_pages = fbl::MakeAutoCall([&]() { node.Free(&pages); });
+
+    ASSERT_EQ(ManagedPmmNode::kNumPages,
+              node.AllocPages(ManagedPmmNode::kNumPages, 0, &pages), "");
+    EXPECT_FALSE(node.take_alloc_failed_no_mem(), "");
+    EXPECT_NULL(node.AllocPage(0, nullptr), "");
+    EXPECT_TRUE(node.take_alloc_failed_no_mem(), "");
+    EXPECT_FALSE(node.has_alloc_failed_no_mem(), "taken");
+    EXPECT_FALSE(node.take_alloc_failed_no_mem(), "");
+
+    ASSERT_TRUE(node.SetFreeMemorySignal(0, UINT64_MAX, &event), "");
+    EXPECT_NULL(node.AllocPage(0, nullptr), "");
+    EXPECT_TRUE(signaled(&event), "a failure after one was taken signals again");
+    END_TEST;
+}
+
 // Committing a VMO larger than what is free fails without taking any page and
 // is not an allocation failure, which would have the OOM thread kill a job with
 // memory plentiful. This runs on the system's pmm, where a running OOM thread
@@ -210,5 +235,6 @@ UNITTEST("free_memory_signal_upper_bound", free_memory_signal_upper_bound_test)
 UNITTEST("free_memory_signal_replaced", free_memory_signal_replaced_test)
 UNITTEST("free_memory_signal_large_request", free_memory_signal_large_request_test)
 UNITTEST("free_memory_signal_alloc_failure", free_memory_signal_alloc_failure_test)
+UNITTEST("free_memory_signal_failure_taken", free_memory_signal_failure_taken_test)
 UNITTEST("commit_beyond_free_memory", commit_beyond_free_memory_test)
 UNITTEST_END_TESTCASE(pmm_signal_tests, "pmm_signal", "PMM free memory signal");

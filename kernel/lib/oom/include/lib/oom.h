@@ -13,12 +13,16 @@
 typedef void(oom_lowmem_callback_t)(size_t shortfall_bytes);
 
 // Initializes the out-of-memory system. If |enable| is true, starts the
-// memory-watcher thread, which calls |lowmem_callback| when the PMM has less
-// than |redline_bytes| free memory, sleeping for |sleep_duration_ns| between
-// checks. After a kill it waits until free memory is |debounce_bytes| above
-// the redline.
+// memory-watcher thread. It sleeps until the PMM signals that free memory has
+// gone more than |debounce_bytes| below |redline_bytes|, then evicts
+// |eviction_delta_bytes| at a time while that frees something and free memory
+// is not yet |debounce_bytes| above the redline; if it is still not, or a page
+// could not be allocated and |trigger_on_alloc_failure| is true, it calls
+// |lowmem_callback| and waits until free memory is |debounce_bytes| above the
+// redline, or |debounce_bytes| below where it was.
 //
 // If |enable| is false, the thread can be started manually using 'k oom start'.
 // TODO(dbort): Add a programmatic way to start/stop the thread.
-void oom_init(bool enable, uint64_t sleep_duration_ns, size_t redline_bytes,
-              size_t debounce_bytes, oom_lowmem_callback_t* lowmem_callback);
+void oom_init(bool enable, size_t redline_bytes, size_t debounce_bytes,
+              size_t eviction_delta_bytes, bool trigger_on_alloc_failure,
+              oom_lowmem_callback_t* lowmem_callback);

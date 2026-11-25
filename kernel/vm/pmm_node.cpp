@@ -357,6 +357,10 @@ bool PmmNode::has_alloc_failed_no_mem() const {
     return alloc_failed_no_mem_.load(fbl::memory_order_relaxed);
 }
 
+bool PmmNode::take_alloc_failed_no_mem() {
+    return alloc_failed_no_mem_.exchange(false, fbl::memory_order_relaxed);
+}
+
 // okay if accessed outside of a lock
 uint64_t PmmNode::CountFreePages() const TA_NO_THREAD_SAFETY_ANALYSIS {
     return free_count_;

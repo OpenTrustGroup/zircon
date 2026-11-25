@@ -111,6 +111,10 @@ bool pmm_has_alloc_failed_no_mem() {
     return pmm_node.has_alloc_failed_no_mem();
 }
 
+bool pmm_take_alloc_failed_no_mem() {
+    return pmm_node.take_alloc_failed_no_mem();
+}
+
 uint64_t pmm_count_total_bytes() {
     return pmm_node.CountTotalBytes();
 }
