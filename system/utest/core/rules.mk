@@ -7,7 +7,17 @@ LOCAL_DIR := $(GET_LOCAL_DIR)
 MODULE := $(LOCAL_DIR)
 
 MODULE_TYPE := userapp
+ifeq (true,$(call TOBOOL,$(WITH_USER_PAGER)))
+# userboot starts a program from the boot filesystem only, and the Fuchsia
+# build's image puts only the core group there (zircon_boot_groups); the test
+# group goes to /system. Where the kernel has the user pager (venus-ci, as
+# nebula's venus-ci, and the arm64 and x64 projects), core-tests runs under
+# userboot (userboot=bin/core-tests userboot.shutdown) and moves to /boot;
+# venus-hee's boot filesystem does not change.
+MODULE_GROUP := core
+else
 MODULE_GROUP := test
+endif
 
 MODULE_SRCS := \
     $(wildcard $(LOCAL_DIR)/*/*.c) \
