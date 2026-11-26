@@ -10,7 +10,7 @@
 ARCH := arm64
 TARGET := arm64
 
-WITH_USER_PAGER := true
+# No user pager, as GRT's venus-hee: venus-ci is the project with it.
 
 include kernel/project/virtual/test.mk
 
