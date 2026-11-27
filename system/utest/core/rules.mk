@@ -7,17 +7,14 @@ LOCAL_DIR := $(GET_LOCAL_DIR)
 MODULE := $(LOCAL_DIR)
 
 MODULE_TYPE := userapp
-ifeq (true,$(call TOBOOL,$(WITH_USER_PAGER)))
 # userboot starts a program from the boot filesystem only, and the Fuchsia
 # build's image puts only the core group there (zircon_boot_groups); the test
-# group goes to /system. Where the kernel has the user pager (venus-ci, as
-# nebula's venus-ci, and the arm64 and x64 projects), core-tests runs under
-# userboot (userboot=bin/core-tests userboot.shutdown) and moves to /boot;
-# venus-hee's boot filesystem does not change.
+# group goes to /system. core-tests runs under userboot
+# (userboot=bin/core-tests userboot.shutdown) with the user pager (venus-ci)
+# and without it (venus-hee), to show that a kernel without the pager is not
+# broken: it is in /boot on every project. nebula's venus-hee, as GRT's, has
+# no core-tests; NORA's reference kernel carries it on purpose.
 MODULE_GROUP := core
-else
-MODULE_GROUP := test
-endif
 
 MODULE_SRCS := \
     $(wildcard $(LOCAL_DIR)/*/*.c) \
